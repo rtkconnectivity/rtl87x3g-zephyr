@@ -6,6 +6,11 @@ mainmenu "Disk driver access test"
 config MAIN_STACK_SIZE
 	default 1280 if (MMC_STACK && IMX_USDHC)
 
+# The detect callback mounts/unmounts on the system workqueue, which needs more
+# stack than the 1024-byte default.
+config SYSTEM_WORKQUEUE_STACK_SIZE
+	default 2048 if DISK_ACCESS_TEST_CARD_DETECT
+
 config DISK_ACCESS_STRESS
 	bool "Endless read/write stress test"
 	help
@@ -27,6 +32,24 @@ config DISK_ACCESS_TEST_POWER_CYCLE
 	  through CTRL_DEINIT/CTRL_INIT many times. Hardware-specific, so off by
 	  default: a plain "west build" then runs only the native Zephyr test
 	  items.
+
+config DISK_ACCESS_TEST_CARD_DETECT
+	bool "Card-detect support in the fs test (test_a_fs_format)"
+	depends on DISK_ACCESS_TEST_FS_FORMAT
+	depends on DISK_DRIVER_SDMMC
+	help
+	  Fold card hot-plug handling into test_a_fs_format: mount/unmount and
+	  disk power happen only at startup and in the SDHC detect-gpios
+	  callback, and a pull restarts the test from format. Needs a board with
+	  detect-gpios plus an operator, so off by default.
+
+config DISK_ACCESS_TEST_CARD_DETECT_TIMEOUT
+	int "Seconds to wait for each manual card insertion/removal"
+	depends on DISK_ACCESS_TEST_CARD_DETECT
+	default 30
+	help
+	  How long the test waits for the operator to plug or unplug the card
+	  before failing.
 
 config DISK_ACCESS_TEST_FS_FORMAT
 	bool "FatFs format test item (test_fs_format)"

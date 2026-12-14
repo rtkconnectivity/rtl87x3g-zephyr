@@ -1,4 +1,20 @@
+#ifndef _OSIF_ZEPHYR_H_
+#define _OSIF_ZEPHYR_H_
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void os_zephyr_patch_init(void);
+/* Register heap_psram0 / heap_psram1 into the multi-heap as RAM_TYPE_PSRAM0 /
+ * RAM_TYPE_PSRAM1. Call it once after the psram has been powered up, then
+ * os_mem_alloc(OS_MEM_TYPE_PSRAM0/1, ...) allocates from the psram.
+ *
+ * Each heap needs its own devicetree memory-region node (heap_psram0 /
+ * heap_psram1); the two are checked separately and a missing node is reported at
+ * runtime, leaving only that one RAM_TYPE unavailable.
+ */
+void psram_heap_init(void);
 
 #define ACTIVE 1
 #define NOT_ACTIVE 0
@@ -44,8 +60,15 @@ struct osif_task {
 typedef void (*pend_func_t)(void *para1, uint32_t para2);
 struct pend_call
 {
-    struct k_work work;
     pend_func_t pend_func;
     void *para1;
     uint32_t para2;
 };
+
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _OSIF_ZEPHYR_H_ */
+

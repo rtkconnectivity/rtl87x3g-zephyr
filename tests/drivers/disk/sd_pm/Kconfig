@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "SD power management test"
+
+config SD_PM_TEST_PLUG_TIMEOUT
+	int "Seconds to wait for each manual card insertion/removal"
+	default 60
+	help
+	  How long a test item waits for the operator to plug or unplug the card
+	  before failing. The wait itself happens in DLPS.
+
+source "Kconfig.zephyr"

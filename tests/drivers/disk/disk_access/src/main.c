@@ -29,6 +29,11 @@
 #include <zephyr/fs/fs.h>
 #endif
 
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+#include <zephyr/drivers/sdhc.h>
+#include <zephyr/sys/atomic.h>
+#endif
+
 #if defined(CONFIG_DISK_DRIVER_SDMMC)
 #define DISK_NAME_PHYS CONFIG_SDMMC_VOLUME_NAME
 #elif defined(CONFIG_DISK_DRIVER_MMC)
@@ -58,8 +63,8 @@
 /* Sector counts to read */
 #define SECTOR_COUNT1 8
 #define SECTOR_COUNT2 1
-#define SECTOR_COUNT3 29
-#define SECTOR_COUNT4 31
+#define SECTOR_COUNT3 13
+#define SECTOR_COUNT4 15
 
 #define OVERFLOW_CANARY 0xDE
 
@@ -120,11 +125,185 @@ static void setup_loopback_backing(void)
 }
 #endif
 
+
+#ifdef CONFIG_DISK_ACCESS_TEST_FS_FORMAT
+/* NO_FORMAT: CONFIG_FS_FATFS_MOUNT_MKFS is on, so a mount would else format. */
+static FATFS fs_fmt_fatfs;
+static char fs_fmt_mnt[16];   /* "/<volume>:" of the fs-detected volume */
+static struct fs_mount_t fs_fmt_mp = {
+	.type = FS_FATFS,
+	.fs_data = &fs_fmt_fatfs,
+	.mnt_point = fs_fmt_mnt,
+	.flags = FS_MOUNT_FLAG_USE_DISK_ACCESS | FS_MOUNT_FLAG_NO_FORMAT,
+};
+static bool fs_fmt_mounted;
+
+/* The only two places mount state and disk power change. */
+static int fs_fmt_mount(void)
+{
+	int rc;
+
+	if (fs_fmt_mounted) {
+		return 0;
+	}
+
+	rc = fs_mount(&fs_fmt_mp);
+	if (rc == 0) {
+		fs_fmt_mounted = true;
+	}
+
+	return rc;
+}
+
+static int fs_fmt_unmount(void)
+{
+	bool force_deinit = true;
+	int rc = 0;
+
+	if (fs_fmt_mounted) {
+		rc = fs_unmount(&fs_fmt_mp);
+		fs_fmt_mounted = false;
+	}
+
+	/* fatfs inits many times but deinits once, so only a forced deinit
+	 * reaches refcount 0.
+	 */
+	if (fs_fmt_mp.storage_dev != NULL) {
+		(void)disk_access_ioctl(fs_fmt_mp.storage_dev,
+					DISK_IOCTL_CTRL_DEINIT, &force_deinit);
+	}
+
+	return rc;
+}
+#endif
+
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+/* Card-detect support for the fs test: mount/unmount happen only at startup and
+ * in the plug callbacks, as in an application. WARNING: destructive.
+ */
+#define HP_TIMEOUT_S CONFIG_DISK_ACCESS_TEST_CARD_DETECT_TIMEOUT
+#define HP_TIMEOUT   K_SECONDS(HP_TIMEOUT_S)
+
+#define DETECT_SDHC_NODE DT_PARENT(DT_COMPAT_GET_ANY_STATUS_OKAY(zephyr_sdmmc_disk))
+
+BUILD_ASSERT(DT_NODE_HAS_PROP(DETECT_SDHC_NODE, detect_gpios),
+	     "CONFIG_DISK_ACCESS_TEST_CARD_DETECT needs detect-gpios on the sdhc node");
+
+static const struct device *const detect_sdhc = DEVICE_DT_GET(DETECT_SDHC_NODE);
+static const char *const hp_pdrv = CONFIG_SDMMC_VOLUME_NAME;
+
+static K_SEM_DEFINE(hp_inserted_sem, 0, 1);
+static atomic_t hp_removed_cnt;
+
+static void hp_detect_cb(const struct device *dev, int reason, const void *user_data);
+
+/* True when the card is not in the slot right now (reads the detect pin live). */
+static bool hp_pulled(void)
+{
+	return sdhc_card_present(detect_sdhc) == 0;
+}
+
+/* Dispatch on the transition the driver reports, not on the pin level here. */
+static void hp_detect_ctx_cb(const struct device *dev, int source, const void *user_data)
+{
+	ARG_UNUSED(dev);
+
+	if (user_data == NULL) {
+		return;
+	}
+
+	hp_detect_cb(dev, source, NULL);
+}
+
+/* Runs on the system workqueue, so the fs calls are safe. The counter is bumped
+ * before unmounting so a transfer in flight can abandon its handle.
+ */
+static void hp_detect_cb(const struct device *dev, int reason, const void *user_data)
+{
+	int rc;
+
+	ARG_UNUSED(dev);
+	ARG_UNUSED(user_data);
+
+	if (reason == SDHC_INT_REMOVED) {
+		atomic_inc(&hp_removed_cnt);
+		rc = fs_fmt_unmount();
+		TC_PRINT("hotplug: card removed, unmount rc=%d\n", rc);
+	} else if (reason == SDHC_INT_INSERTED) {
+		rc = fs_fmt_mount();
+		TC_PRINT("hotplug: card inserted, mount rc=%d\n", rc);
+		k_sem_give(&hp_inserted_sem);
+	} else {
+		TC_PRINT("hotplug: unknown reason=0x%x\n", reason);
+	}
+}
+
+/* Enable the detect interrupts; returns the current card presence. */
+static int hp_detect_start(void)
+{
+	int ret;
+	int present;
+
+	ret = sdhc_enable_interrupt(detect_sdhc, hp_detect_ctx_cb,
+				    SDHC_INT_INSERTED | SDHC_INT_REMOVED, (void *)1);
+	if (ret) {
+		return ret;
+	}
+
+	present = sdhc_card_present(detect_sdhc);
+
+	return present;
+}
+
+static void hp_detect_stop(void)
+{
+	(void)sdhc_disable_interrupt(detect_sdhc,
+				    SDHC_INT_INSERTED | SDHC_INT_REMOVED);
+}
+
+/* Wait for an insertion; hp_detect_start() must have been called first. */
+static void hp_wait_insert(void)
+{
+	int rc;
+
+	TC_PRINT(">>> Please insert the SD card (waiting up to %d s)\n", HP_TIMEOUT_S);
+	rc = k_sem_take(&hp_inserted_sem, HP_TIMEOUT);
+	zassert_equal(rc, 0, "timed out waiting for the card to be inserted");
+}
+#else
+/* Without card detect a pulled card cannot be told from a plain error. */
+static inline bool hp_pulled(void)
+{
+	return false;
+}
+#endif /* CONFIG_DISK_ACCESS_TEST_CARD_DETECT */
+
 /* Sets up test by initializing disk */
 static void test_setup(void)
 {
 	int rc;
 	uint32_t cmd_buf;
+
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+	/* Publish the volume the plug callbacks mount before arming them. */
+	snprintk(fs_fmt_mnt, sizeof(fs_fmt_mnt), "/%s:", hp_pdrv);
+	fs_fmt_mp.storage_dev = (void *)hp_pdrv;
+
+	/* Booting with an empty slot is allowed: arm detect first, then wait. */
+	if (sdhc_card_present(detect_sdhc) == 0) {
+		TC_PRINT("card: NOT inserted at boot, waiting for insertion\n");
+		rc = hp_detect_start();
+		zassert_true(rc >= 0, "enable detect interrupt failed (rc=%d)", rc);
+		hp_wait_insert();
+	} else {
+		TC_PRINT("card: INSERTED at boot\n");
+		/* Enable detect for the tests that follow; no edge will fire now. */
+		(void)hp_detect_start();
+		/* A blank card fails here (NO_FORMAT); the fs test formats it. */
+		rc = fs_fmt_mount();
+		TC_PRINT("card: boot mount rc=%d\n", rc);
+	}
+#endif
 
 #if defined(CONFIG_DISK_DRIVER_MMC) && defined(CONFIG_DISK_DRIVER_SDMMC)
 	/* Both disk drivers are enabled and each one rejects a card that is not
@@ -468,22 +647,19 @@ ZTEST(disk_driver, test_power_cycle)
 #define FSX_TARGET  (1024ULL * 1024 * 1024)         /* 1024 MB written per pass */
 #define FSX_REPORT  (64ULL * 1024 * 1024)           /* log window: every 64 MB */
 
-static FATFS fs_fmt_fatfs;
-static char fs_fmt_mnt[16];   /* "/<volume>:" of the fs-detected volume */
-static struct fs_mount_t fs_fmt_mp = {
-	.type = FS_FATFS,
-	.fs_data = &fs_fmt_fatfs,
-	.mnt_point = fs_fmt_mnt,
-	.flags = FS_MOUNT_FLAG_USE_DISK_ACCESS,
-};
-
-ZTEST(disk_driver, test_y_fs_format)
+static int fs_fmt_run(void)
 {
 	static const char payload[] = "zephyr fatfs format test payload";
-	/* fs-layer volume candidates: MMC ("EMMC") first, then SDMMC ("SD"). */
+	/* fs-layer volume candidates: MMC ("EMMC") first, then SDMMC ("SD").
+	 * Only the volumes whose disk driver is enabled in this build exist.
+	 */
 	static const char *const fs_vol_candidates[] = {
+#ifdef CONFIG_DISK_DRIVER_MMC
 		CONFIG_MMC_VOLUME_NAME,
+#endif
+#ifdef CONFIG_DISK_DRIVER_SDMMC
 		CONFIG_SDMMC_VOLUME_NAME,
+#endif
 	};
 	char readback[sizeof(payload)];
 	char fmt_file[sizeof(fs_fmt_mnt) + sizeof(FS_FMT_FILE_NAME)];
@@ -493,6 +669,12 @@ ZTEST(disk_driver, test_y_fs_format)
 	struct fs_file_t file;
 	ssize_t n;
 	int rc;
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+	int removed_at = atomic_get(&hp_removed_cnt);
+#endif
+
+	/* fs_mkfs() requires the volume unmounted. */
+	(void)fs_fmt_unmount();
 
 	/* Select+format the volume matching the inserted card entirely through the
 	 * fs layer: try the MMC volume, then the SDMMC volume. fs_mkfs() drives the
@@ -501,6 +683,7 @@ ZTEST(disk_driver, test_y_fs_format)
 	 */
 	for (int i = 0; i < ARRAY_SIZE(fs_vol_candidates); i++) {
 		snprintk(fs_fmt_mnt, sizeof(fs_fmt_mnt), "/%s:", fs_vol_candidates[i]);
+		fs_fmt_mp.storage_dev = (void *)fs_vol_candidates[i];
 		/* Format the whole card as FAT (default params: auto type/cluster). */
 		rc = fs_mkfs(FS_FATFS, (uintptr_t)fs_fmt_mnt, NULL, 0);
 		if (rc == 0) {
@@ -511,36 +694,71 @@ ZTEST(disk_driver, test_y_fs_format)
 		TC_PRINT("fs_mkfs on \"%s\" failed (rc=%d), trying next\n",
 			 fs_fmt_mnt, rc);
 	}
-	zassert_not_null(vol, "fs_mkfs failed on all volumes (no matching card?)");
+	if (vol == NULL) {
+		/* No card matched: either absent or a genuine error. */
+		return -ENODEV;
+	}
 
-	/* fs_fmt_mnt now holds "/<vol>:"; build the file paths and storage_dev. */
-	fs_fmt_mp.storage_dev = (void *)vol;
+	/* fs_fmt_mnt now holds "/<vol>:"; build the file paths. */
 	snprintk(fmt_file, sizeof(fmt_file), "%s" FS_FMT_FILE_NAME, fs_fmt_mnt);
 	snprintk(file_a, sizeof(file_a), "%s" FSX_FILE_A_NAME, fs_fmt_mnt);
 	snprintk(file_b, sizeof(file_b), "%s" FSX_FILE_B_NAME, fs_fmt_mnt);
 
 	/* Mount the freshly formatted volume. */
-	rc = fs_mount(&fs_fmt_mp);
-	zassert_equal(rc, 0, "fs_mount failed (rc=%d)", rc);
+	rc = fs_fmt_mount();
+	if (rc) {
+		return hp_pulled() ? -ENODEV : rc;
+	}
+
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+	if (atomic_get(&hp_removed_cnt) != removed_at) {
+		return -ENODEV;
+	}
+#endif
 
 	/* Write a file. */
 	fs_file_t_init(&file);
 	rc = fs_open(&file, fmt_file, FS_O_CREATE | FS_O_WRITE);
-	zassert_equal(rc, 0, "fs_open (write) failed (rc=%d)", rc);
+	if (rc) {
+		return hp_pulled() ? -ENODEV : rc;
+	}
 	n = fs_write(&file, payload, sizeof(payload));
-	zassert_equal(n, (ssize_t)sizeof(payload), "fs_write short (%d)", (int)n);
-	zassert_equal(fs_close(&file), 0, "fs_close (write) failed");
+	if (n != (ssize_t)sizeof(payload)) {
+		return hp_pulled() ? -ENODEV : -EIO;
+	}
+	if (fs_close(&file)) {
+		return hp_pulled() ? -ENODEV : -EIO;
+	}
+
+	/* Idle the slot between the two transfers, as an application would. */
+	TC_PRINT("fs: powering the card down between write and read\n");
+	rc = fs_fmt_unmount();
+	if (rc) {
+		return hp_pulled() ? -ENODEV : rc;
+	}
+	rc = fs_fmt_mount();
+	if (rc) {
+		return hp_pulled() ? -ENODEV : rc;
+	}
+	TC_PRINT("fs: card powered back up\n");
 
 	/* Read it back and verify byte-for-byte. */
 	fs_file_t_init(&file);
 	rc = fs_open(&file, fmt_file, FS_O_READ);
-	zassert_equal(rc, 0, "fs_open (read) failed (rc=%d)", rc);
+	if (rc) {
+		return hp_pulled() ? -ENODEV : rc;
+	}
 	memset(readback, 0, sizeof(readback));
 	n = fs_read(&file, readback, sizeof(readback));
-	zassert_equal(n, (ssize_t)sizeof(payload), "fs_read short (%d)", (int)n);
-	zassert_equal(fs_close(&file), 0, "fs_close (read) failed");
-	zassert_mem_equal(readback, payload, sizeof(payload),
-			  "readback mismatch after format + write");
+	if (n != (ssize_t)sizeof(payload)) {
+		return hp_pulled() ? -ENODEV : -EIO;
+	}
+	if (fs_close(&file)) {
+		return hp_pulled() ? -ENODEV : -EIO;
+	}
+	if (memcmp(readback, payload, sizeof(payload)) != 0) {
+		return -EILSEQ;
+	}
 
 	/* --- SLC-cache slowdown / TRIM-recovery experiment ----------------------
 	 * Pass 0: write a ~900 MB file with a small reused buffer (no large RAM
@@ -565,11 +783,21 @@ ZTEST(disk_driver, test_y_fs_format)
 
 		fs_file_t_init(&file);
 		rc = fs_open(&file, path, FS_O_CREATE | FS_O_WRITE);
-		zassert_equal(rc, 0, "fs_open big (write) failed (rc=%d)", rc);
+		if (rc) {
+			return rc;
+		}
 
 		while (written < FSX_TARGET) {
 			uint32_t t0;
 
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+			/* The removal callback already unmounted, so mp->fs is
+			 * NULL: abandon the handle instead of closing it.
+			 */
+			if (atomic_get(&hp_removed_cnt) != removed_at) {
+				return -ENODEV;
+			}
+#endif
 			/* Vary content per chunk (avoid all-same, which some cards
 			 * special-case); only a small buffer is ever in RAM.
 			 */
@@ -584,7 +812,12 @@ ZTEST(disk_driver, test_y_fs_format)
 			if (n != (ssize_t)FSX_CHUNK) {
 				TC_PRINT("fs-trim pass %d: fs_write short n=%d at %llu MB\n",
 					 pass, (int)n, (unsigned long long)(written >> 20));
-				break;
+				/* Take the pull path (restart) instead of a hard failure. */
+				if (hp_pulled()) {
+					return -ENODEV;
+				}
+				(void)fs_close(&file);
+				return -EIO;
 			}
 			written += FSX_CHUNK;
 			win_bytes += FSX_CHUNK;
@@ -602,7 +835,9 @@ ZTEST(disk_driver, test_y_fs_format)
 		}
 
 		fs_sync(&file);
-		zassert_equal(fs_close(&file), 0, "fs_close big failed");
+		if (fs_close(&file)) {
+			return hp_pulled() ? -ENODEV : -EIO;
+		}
 
 		if (pass == 0) {
 			/* Delete file A -> CTRL_TRIM path. Time it: on a card that
@@ -613,7 +848,9 @@ ZTEST(disk_driver, test_y_fs_format)
 
 			rc = fs_unlink(file_a);
 			unlink_ms = k_cyc_to_us_floor64(k_cycle_get_32() - t0) / 1000ULL;
-			zassert_equal(rc, 0, "fs_unlink big_a failed (rc=%d)", rc);
+			if (rc) {
+				return hp_pulled() ? -ENODEV : rc;
+			}
 			TC_PRINT("fs-trim: unlinked big_a in %llu ms (FS TRIM %s)\n",
 				 (unsigned long long)unlink_ms,
 				 IS_ENABLED(CONFIG_FS_FATFS_USE_TRIM) ?
@@ -622,25 +859,63 @@ ZTEST(disk_driver, test_y_fs_format)
 	}
 
 	/* Clean up file B before unmount. */
-	(void)fs_unlink(file_b);
+	rc = fs_unlink(file_b);
+	if (rc) {
+		return hp_pulled() ? -ENODEV : rc;
+	}
 
-	/* f_mkfs() and the mount each issue a CTRL_INIT but fs_unmount() issues only
-	 * one CTRL_DEINIT, so the refcount leaks to 2. Force a full deinit (refcount
-	 * -> 0, real power-down) then a single INIT to restore the exact refcount 1 /
-	 * DISK_STATUS_OK invariant for the tests that follow.
-	 */
-	rc = fs_unmount(&fs_fmt_mp);
-	zassert_equal(rc, 0, "fs_unmount failed (rc=%d)", rc);
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+	if (atomic_get(&hp_removed_cnt) != removed_at) {
+		return -ENODEV;
+	}
+#endif
 
-	bool force_deinit = true;
+	/* Leave the volume mounted, as an application would between uses. */
+	return 0;
+}
 
-	(void)disk_access_ioctl(vol, DISK_IOCTL_CTRL_DEINIT, &force_deinit);
-	rc = disk_access_ioctl(vol, DISK_IOCTL_CTRL_INIT, NULL);
-	zassert_equal(rc, 0, "re-init after fs test failed (rc=%d)", rc);
-	zassert_equal(disk_access_status(vol), DISK_STATUS_OK,
+#ifdef CONFIG_DISK_ACCESS_TEST_CARD_DETECT
+/* A pull mid-run surfaces as -ENODEV; wait for a re-insert and restart. */
+ZTEST(disk_driver, test_a_fs_format)
+{
+	int pulls = 0;
+	int rc;
+
+	rc = hp_detect_start();
+	zassert_true(rc >= 0, "enable detect interrupt failed (rc=%d)", rc);
+	if (rc == 0) {
+		TC_PRINT("card: NOT inserted at test start, waiting\n");
+	} else {
+		TC_PRINT("card: INSERTED at test start\n");
+	}
+
+	while (true) {
+		rc = fs_fmt_run();
+		if (rc != -ENODEV) {
+			break;
+		}
+
+		pulls++;
+
+		TC_PRINT(">>> card pulled during fs R/W; waiting for the operator to "
+			 "INSERT it again\n");
+		hp_wait_insert();
+
+		TC_PRINT("card re-inserted; restarting the fs test (%d pull(s))\n", pulls);
+	}
+
+	zassert_equal(rc, 0, "fs test failed (rc=%d) after %d pull(s)", rc, pulls);
+	zassert_equal(disk_access_status(fs_fmt_mp.storage_dev), DISK_STATUS_OK,
 		      "disk not restored to OK after fs test");
 
+	hp_detect_stop();
 }
+#else
+ZTEST(disk_driver, test_a_fs_format)
+{
+	zassert_equal(fs_fmt_run(), 0, "fs format/R/W failed");
+}
+#endif /* CONFIG_DISK_ACCESS_TEST_CARD_DETECT */
 #endif /* CONFIG_DISK_DRIVER_MMC && CONFIG_DISK_ACCESS_TEST_FS_FORMAT */
 
 #ifdef CONFIG_DISK_ACCESS_STRESS

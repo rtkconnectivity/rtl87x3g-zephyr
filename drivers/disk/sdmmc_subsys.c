@@ -114,10 +114,16 @@ static int disk_sdmmc_access_ioctl(struct disk_info *disk, uint8_t cmd, void *bu
 	}
 #endif
 	case DISK_IOCTL_CTRL_DEINIT:
-		sdmmc_ioctl(&data->card, DISK_IOCTL_CTRL_SYNC, NULL);
 #if defined(CONFIG_SOC_SERIES_RTL87X3G)
+		/* With the clock gated a sync spins out CONFIG_SD_DATA_TIMEOUT. */
+		if (data->status != SD_UNINIT) {
+			sdmmc_ioctl(&data->card, DISK_IOCTL_CTRL_SYNC, NULL);
+		}
+
 		extern void sdmmc_rtl87x3g_deinit(struct sd_card *card);
 		sdmmc_rtl87x3g_deinit(&data->card);
+#else
+		sdmmc_ioctl(&data->card, DISK_IOCTL_CTRL_SYNC, NULL);
 #endif
 		/* sd_init() will toggle power to SDMMC, so we can just mark
 		 * disk as uninitialized

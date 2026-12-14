@@ -1,0 +1,77 @@
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/gpio/realtek-rtl87x3g-gpio.h>
+
+&sdhc0 {
+	pin-group = <1>;
+	bus-width = <4>;
+	max-bus-freq = <50000000>;
+	pwr-gpios = <&gpioa 15 GPIO_ACTIVE_HIGH>;
+	/* Detect switch grounds the pin while a card is in the slot. PM_WAKEUP
+	 * is what lets a plug event wake the system out of DLPS.
+	 */
+	detect-gpios = <&gpiob 15 (GPIO_ACTIVE_LOW | GPIO_PULL_UP |
+				 RTL87X3G_GPIO_INPUT_PM_WAKEUP |
+				 RTL87X3G_GPIO_INPUT_DEBOUNCE_MS(50))>;
+	power-delay-ms = <0>;
+	/* All three states the driver switches between must exist here. */
+	pinctrl-0 = <&sdhc0_default>;
+	pinctrl-1 = <&sdhc0_sleep>;
+	pinctrl-2 = <&sdhc0_bus_off>;
+	pinctrl-names = "default", "sleep", "bus-off";
+	status = "okay";
+	sdcard_disk0: sdcard_disk0 {
+		compatible = "zephyr,sdmmc-disk";
+		status = "okay";
+	};
+};
+
+&pinctrl {
+	sdhc0_default: sdhc0_default {
+		group1 {
+			psels = <RTL87X3G_PSEL(HS_P2_3_SDH0_CLK, P2_3, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(HS_P2_4_SDH0_CMD, P2_4, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(HS_P2_5_SDH0_DATA0, P2_5, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(HS_P2_6_SDH0_DATA1, P2_6, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(HS_P2_7_SDH0_DATA2, P2_7, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(HS_P4_0_SDH0_DATA3, P4_0, DIR_IN, DRV_HIGH, PULL_UP)>;
+			bias-pull-strong;
+			current-level = <1>;
+		};
+	};
+
+	/* DLPS: the card stays powered, so hold the lines pulled up rather than
+	 * letting CMD or DAT be driven low while the controller is off.
+	 */
+	sdhc0_sleep: sdhc0_sleep {
+		group1 {
+			psels = <RTL87X3G_PSEL(SW_MODE, P2_3, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_4, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_5, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_6, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_7, DIR_IN, DRV_HIGH, PULL_UP)>,
+				<RTL87X3G_PSEL(SW_MODE, P4_0, DIR_IN, DRV_HIGH, PULL_UP)>;
+		};
+	};
+
+	/* Bus off: card power is removed, so pull the lines down instead - a
+	 * pull-up into an unpowered card leaks current through its ESD diodes.
+	 */
+	sdhc0_bus_off: sdhc0_bus_off {
+		group1 {
+			psels = <RTL87X3G_PSEL(SW_MODE, P2_3, DIR_IN, DRV_HIGH, PULL_DOWN)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_4, DIR_IN, DRV_HIGH, PULL_DOWN)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_5, DIR_IN, DRV_HIGH, PULL_DOWN)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_6, DIR_IN, DRV_HIGH, PULL_DOWN)>,
+				<RTL87X3G_PSEL(SW_MODE, P2_7, DIR_IN, DRV_HIGH, PULL_DOWN)>,
+				<RTL87X3G_PSEL(SW_MODE, P4_0, DIR_IN, DRV_HIGH, PULL_DOWN)>;
+		};
+	};
+};
+
+&gpioa {
+	status = "okay";
+};
+
+&gpiob {
+	status = "okay";
+};

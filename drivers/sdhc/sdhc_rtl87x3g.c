@@ -22,6 +22,9 @@
 #include "rtl876x_sdio.h"
 #include "clock.h"
 #include "trace.h"
+#ifdef CONFIG_PM_DEVICE
+#include "power_manager_unit_platform.h"
+#endif
 
 LOG_MODULE_REGISTER(sdhc, CONFIG_SDHC_LOG_LEVEL);
 
@@ -48,20 +51,26 @@ BUILD_ASSERT(CONFIG_HEAP_MEM_POOL_SIZE > (2 * sizeof(SDIO_ADMA2TypeDef)));
 
 #define DAT3_0_LINE_SIGNAL_LEVEL_MASK   (BIT23 | BIT22 | BIT21 | BIT20)
 
+#define SDHC_WAIT_SPIN_MS_THRESHOLD     CONFIG_SDHC_RTL87X3G_WAIT_SPIN_MS_THRESHOLD
+
+#define SDHC_SRC_CLOCK_100M             100000000
+#define SDHC_SRC_CLOCK_40M              40000000
+/* Bus clock above which PLL1 is worth the power, once tuning lets the bus pick. */
+#define SDHC_SRC_CLOCK_PLL1_MIN_BUS     20000000
+/* The sampling delay enumeration runs on, before tuning measures one. */
+#define SDHC_BUS_DELAY_DEFAULT          0
+
 extern void SDH_ClockCmd(SDIO_TypeDef *SDIOx, FunctionalState NewState);
 extern void SDH_PlugAndErrorIntConfig(SDIO_TypeDef *SDIOx);
 static int sdhc_rtl87x3g_reset(const struct device *dev);
+static int sdhc_rtl87x3g_detect_read(const struct device *dev);
+static bool sdhc_rtl87x3g_detect_available(const struct device *dev);
+static bool sdhc_rtl87x3g_card_removed(const struct device *dev);
 
 static uint32_t div_values[] = {1, 2, 4, 8, 16, 32, 64, 128, 256};
 static uint32_t div_params[] = {SDIO_CLOCK_DIV_1,  SDIO_CLOCK_DIV_2,   SDIO_CLOCK_DIV_4,
 				SDIO_CLOCK_DIV_8,  SDIO_CLOCK_DIV_16,  SDIO_CLOCK_DIV_32,
 				SDIO_CLOCK_DIV_64, SDIO_CLOCK_DIV_128, SDIO_CLOCK_DIV_256};
-struct gpio_callback sdio_int_gpio_cb;
-
-#define DEVICE_DT_GET_AND_COMMA(node_id) DEVICE_DT_GET(node_id),
-static const struct device *const devices[] = {
-	DT_FOREACH_STATUS_OKAY(DT_DRV_COMPAT, DEVICE_DT_GET_AND_COMMA)};
-
 typedef enum {
 	SD_RESP_NO,
 	SD_RSP_LEN_136,
@@ -98,6 +107,7 @@ struct sdhc_rtl87x3g_config {
 	const struct pinctrl_dev_config *pcfg;
 	const struct gpio_dt_spec pwr_gpio;
 	const struct gpio_dt_spec int_gpio;
+	const struct gpio_dt_spec detect_gpio;
 	void (*sd_irq_connect)(void);
 	void (*sd_irq_enable)(void);
 	void (*sd_irq_disable)(void);
@@ -106,6 +116,13 @@ struct sdhc_rtl87x3g_config {
 };
 
 struct sdhc_rtl87x3g_data {
+	const struct device *dev;
+	struct gpio_callback int_gpio_cb;
+	struct gpio_callback detect_gpio_cb;
+	struct k_work detect_work;
+	struct k_work sdio_work;
+	int detect_sources;
+	bool card_present;
 	uint8_t bus_width;
 	uint32_t src_clock;
 	uint32_t bus_clock;
@@ -115,13 +132,28 @@ struct sdhc_rtl87x3g_data {
 	sdhc_interrupt_cb_t cb;
 	void *user_data;
 	bool sdio_int_en;
+	bool sdio_int_masked;
 	bool initialized;
 	bool tuned;
 	bool tuning;
+	/* Set once tuning starts: the source clock then follows the bus clock
+	 * instead of staying pinned to PLL1 100MHz.
+	 */
+	bool src_follows_bus;
+	/* Whether a source clock request is held with the platform. Not implied by
+	 * src_clock: dropping the request leaves the mux on the 40MHz source.
+	 */
+	bool src_requested;
 	uint32_t bus_delay;
+	/* The delay tuning measured, kept across a bus off so the card can pick it
+	 * back up without sweeping again. Valid while tuned.
+	 */
+	uint32_t tuned_bus_delay;
 	uint16_t sdio_err_status;
 	bool recovery_failed;
 	uint8_t cur_cmd;
+	uint8_t pin_state;
+	int8_t pwr_level;
 #ifdef CONFIG_PM_DEVICE
 	SDHCStoreReg_Typedef store_buf;
 #endif
@@ -132,6 +164,120 @@ typedef struct {
 } T_SDH_PROP;
 
 extern T_SDH_PROP sdh_prop[2];
+
+#ifdef CONFIG_PM_DEVICE
+/* Hold DLPS off for the duration of a command: suspending mid-command cuts the
+ * controller's power domain away from a card that is still answering. Shared by
+ * all instances, since a check callback takes no context.
+ */
+static atomic_t sdhc_dlps_block_cnt;
+
+typedef PMCheckResult (*POWERCheckFunc)();
+extern int32_t power_check_cb_register(POWERCheckFunc func);
+
+static PMCheckResult sdhc_rtl87x3g_pm_check(void)
+{
+	return (atomic_get(&sdhc_dlps_block_cnt) == 0) ? PM_CHECK_PASS : PM_CHECK_FAIL;
+}
+
+static void sdhc_rtl87x3g_dlps_block(void)
+{
+	atomic_val_t prev = atomic_inc(&sdhc_dlps_block_cnt);
+
+	ARG_UNUSED(prev);
+}
+
+static void sdhc_rtl87x3g_dlps_unblock(void)
+{
+	atomic_val_t prev = atomic_dec(&sdhc_dlps_block_cnt);
+
+	__ASSERT(prev > 0, "sdhc DLPS block count underflow");
+
+	ARG_UNUSED(prev);
+}
+#else
+#define sdhc_rtl87x3g_dlps_block()   do { } while (0)
+#define sdhc_rtl87x3g_dlps_unblock() do { } while (0)
+#endif /* CONFIG_PM_DEVICE */
+
+/* Last pinctrl state / power gpio level the driver applied; unset means it has
+ * not touched them since boot.
+ */
+#define SDHC_PIN_STATE_UNSET 0xFFU
+#define SDHC_PWR_LEVEL_UNSET (-1)
+
+#ifdef CONFIG_SDHC_RTL87X3G_PIN_LOG
+static const char *sdhc_pin_state_str(uint8_t state)
+{
+	switch (state) {
+	case PINCTRL_STATE_DEFAULT:
+		return "default";
+	case PINCTRL_STATE_SLEEP:
+		return "sleep";
+	case PINCTRL_STATE_INTERRUPT:
+		return "interrupt";
+	case PINCTRL_STATE_BUS_OFF:
+		return "bus_off";
+	case SDHC_PIN_STATE_UNSET:
+		return "unset";
+	default:
+		return "?";
+	}
+}
+#endif
+
+static int sdhc_rtl87x3g_pinctrl_apply(const struct device *dev, uint8_t state, const char *who)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	int ret = pinctrl_apply_state(cfg->pcfg, state);
+
+#ifdef CONFIG_SDHC_RTL87X3G_PIN_LOG
+	if (ret == -ENOENT) {
+		/* Not defined by the board: fine for the optional sleep and
+		 * interrupt states, the pins just stay where they were.
+		 */
+		DBG_DIRECT("[sdhc] pinctrl %s kept, no \"%s\" state on this board (%s)",
+			   sdhc_pin_state_str(data->pin_state), sdhc_pin_state_str(state), who);
+	} else if (ret < 0) {
+		DBG_DIRECT("[sdhc] pinctrl %s -> %s FAILED %d (%s)",
+			   sdhc_pin_state_str(data->pin_state), sdhc_pin_state_str(state), ret, who);
+	} else if (data->pin_state != state) {
+		DBG_DIRECT("[sdhc] pinctrl %s -> %s (%s)", sdhc_pin_state_str(data->pin_state),
+			   sdhc_pin_state_str(state), who);
+	}
+#else
+	ARG_UNUSED(who);
+#endif
+
+	if (ret == 0) {
+		data->pin_state = state;
+	}
+
+	return ret;
+}
+
+static void sdhc_rtl87x3g_pwr_set(const struct device *dev, int level, const char *who)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	if (!cfg->pwr_gpio.port) {
+		return;
+	}
+
+	gpio_pin_set_dt(&cfg->pwr_gpio, level);
+
+#ifdef CONFIG_SDHC_RTL87X3G_PIN_LOG
+	if (data->pwr_level != level) {
+		DBG_DIRECT("[sdhc] pwr gpio %d -> %d (%s)", data->pwr_level, level, who);
+	}
+#else
+	ARG_UNUSED(who);
+#endif
+
+	data->pwr_level = level;
+}
 
 static void SDH_SendCommand(SDIO_TypeDef *SDIOx, T_SDH_CMD_CFG *p_sdh_cmd)
 {
@@ -147,13 +293,29 @@ static void SDH_SendCommand(SDIO_TypeDef *SDIOx, T_SDH_CMD_CFG *p_sdh_cmd)
 	SDIO_SendCommand(SDIOx, &SDIO_CmdInitStructure);
 }
 
-static int SDH_WaitCmdLineIdle(SDIO_TypeDef *SDIOx, uint32_t timeout_ms)
+static int SDH_WaitCmdLineIdle(const struct device *dev, uint32_t timeout_ms)
 {
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	SDIO_TypeDef *SDIOx = (SDIO_TypeDef *)cfg->sdio_base;
 	int64_t start_time = k_uptime_get();
+	int64_t elapsed;
 
 	while (SDIO_GetFlagStatus(SDIOx, SDIO_FLAG_CMD_INHIBIT) == SET) {
-		if ((k_uptime_get() - start_time) >= timeout_ms) {
+		elapsed = k_uptime_get() - start_time;
+
+		if (elapsed >= timeout_ms) {
 			return -EIO;
+		}
+
+		/* Spin first so a fast command is not charged a tick, then yield:
+		 * the detect workqueue shares this cooperative priority.
+		 */
+		if (SDHC_WAIT_SPIN_MS_THRESHOLD != 0 && elapsed >= SDHC_WAIT_SPIN_MS_THRESHOLD) {
+			k_sleep(K_MSEC(1));
+		}
+
+		if (sdhc_rtl87x3g_card_removed(dev)) {
+			return -ENODEV;
 		}
 	}
 
@@ -166,16 +328,28 @@ static int SDH_WaitCmdDatComplete(const struct device *dev, uint32_t timeout_ms)
 	struct sdhc_rtl87x3g_data *data = dev->data;
 	SDIO_TypeDef *SDIOx = (SDIO_TypeDef *)cfg->sdio_base;
 	int64_t start_time = k_uptime_get();
+	int64_t elapsed;
 
 	/* Wait for DAT-inhibit to clear. A data CRC still completes, so only a
 	 * genuine stall (inhibit never clears) hits the timeout and fails.
 	 */
 	while (SDIO_GetFlagStatus(SDIOx, SDIO_FLAG_CMD_DAT_INHIBIT) == SET) {
-		if ((k_uptime_get() - start_time) >= timeout_ms) {
+		elapsed = k_uptime_get() - start_time;
+
+		if (elapsed >= timeout_ms) {
 			LOG_ERR("WaitCmdDat: TIMEOUT cmd %u after %ums, no idle "
 				"(present 0x%x)", data->cur_cmd, timeout_ms,
 				(unsigned int)SDIOx->PRESENT_STATE);
 			return -EIO;
+		}
+
+		/* See SDH_WaitCmdLineIdle(). */
+		if (SDHC_WAIT_SPIN_MS_THRESHOLD != 0 && elapsed >= SDHC_WAIT_SPIN_MS_THRESHOLD) {
+			k_sleep(K_MSEC(1));
+		}
+
+		if (sdhc_rtl87x3g_card_removed(dev)) {
+			return -ENODEV;
 		}
 	}
 
@@ -267,6 +441,8 @@ static int SDH_BusDelaySel(SDIO_TypeDef *SDIOx, uint32_t bus_wide, uint8_t bus_d
 	return 0;
 }
 
+static int sdhc_rtl87x3g_detect_arm(const struct device *dev, bool inserted);
+
 typedef union {
 	uint32_t d32;
 	struct {
@@ -354,16 +530,17 @@ static int sdhc_rtl87x3g_err_recovery(const struct device *dev)
 		goto exit_recovery;
 	}
 
-	k_busy_wait(100); /* need more than 40us for the card to settle */
+exit_recovery:
+	if (!sdhc_rtl87x3g_card_removed(dev)) {
+		k_busy_wait(100); /* need more than 40us for the card to settle */
 
-	if ((sdio_base->PRESENT_STATE & DAT3_0_LINE_SIGNAL_LEVEL_MASK) !=
-	    DAT3_0_LINE_SIGNAL_LEVEL_MASK) {
-		ret = -EIO;
-		LOG_ERR("SDHC err recovery: DAT[3:0] not idle after CMD12");
-		goto exit_recovery;
+		if ((sdio_base->PRESENT_STATE & DAT3_0_LINE_SIGNAL_LEVEL_MASK) !=
+		    DAT3_0_LINE_SIGNAL_LEVEL_MASK) {
+			ret = -EIO;
+			LOG_ERR("SDHC err recovery: DAT[3:0] not idle after CMD12");
+		}
 	}
 
-exit_recovery:
 	data->sdio_err_status = 0;
 
 	/* enable error interrupt signal */
@@ -371,27 +548,74 @@ exit_recovery:
 	return ret;
 }
 
+/* Silence the card interrupt from interrupt context. It is level driven and the
+ * card holds it until the consumer clears it, so without this the interrupt
+ * re-enters and the work item below never gets to run.
+ */
+static void sdhc_rtl87x3g_sdio_int_mask(const struct device *dev)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	data->sdio_int_masked = true;
+
+	if (data->bus_width == 4) {
+		if (cfg->int_gpio.port != NULL) {
+			gpio_pin_interrupt_configure(cfg->int_gpio.port, cfg->int_gpio.pin,
+						     GPIO_INT_DISABLE);
+		}
+	} else if (data->initialized) {
+		SDIO_INTConfig(sdio_base, SDIO_INT_CARD, DISABLE);
+		SDIO_INTStatusConfig(sdio_base, SDIO_INT_CARD, DISABLE);
+		SDIO_ClearINTPendingBit(sdio_base, SDIO_INT_CARD);
+	}
+}
+
+/* Publish an SDIO card interrupt, deferred like a detect event. */
+static void sdhc_rtl87x3g_sdio_report(const struct device *dev)
+{
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	sdhc_rtl87x3g_sdio_int_mask(dev);
+
+	k_work_submit(&data->sdio_work);
+}
+
+/* Hand the card interrupt to the consumer from thread context, like a plug
+ * event. It stays masked until the next command completes: servicing the card
+ * is what releases the line, so re-arming any earlier would re-enter at once.
+ */
+static void sdhc_rtl87x3g_sdio_work_handler(struct k_work *work)
+{
+	struct sdhc_rtl87x3g_data *data = CONTAINER_OF(work, struct sdhc_rtl87x3g_data, sdio_work);
+	const struct device *dev = data->dev;
+
+	if (data->cb && data->sdio_int_en) {
+		data->cb(dev, SDHC_INT_SDIO, data->user_data);
+	}
+}
+
 static void sdio_int_gpio_cb_func(const struct device *dev_in, struct gpio_callback *gpio_cb,
 				  uint32_t pins)
 {
-	const struct sdhc_rtl87x3g_config *config;
-	struct sdhc_rtl87x3g_data *data;
+	struct sdhc_rtl87x3g_data *data =
+		CONTAINER_OF(gpio_cb, struct sdhc_rtl87x3g_data, int_gpio_cb);
 
-	for (int i = 0; i < ARRAY_SIZE(devices); i++) {
-		data = (struct sdhc_rtl87x3g_data *)(devices[i]->data);
-		config = (struct sdhc_rtl87x3g_config *)(devices[i]->config);
-		if (dev_in == config->int_gpio.port && pins & BIT(config->int_gpio.pin)) {
-			if (data->cb) {
-				data->cb(devices[i], SDHC_INT_SDIO, data->user_data);
-			}
-		}
-	}
+	ARG_UNUSED(dev_in);
+	ARG_UNUSED(pins);
+
+	sdhc_rtl87x3g_sdio_report(data->dev);
 }
 
 static int sdhc_rtl87x3g_enable_interrupt_pin(const struct device *dev)
 {
 	const struct sdhc_rtl87x3g_config *config = dev->config;
 	int ret;
+
+	if (config->int_gpio.port == NULL) {
+		return -ENOTSUP;
+	}
 
 	ret = gpio_pin_configure(config->int_gpio.port, config->int_gpio.pin,
 				 (config->int_gpio.dt_flags | GPIO_INPUT | GPIO_PULL_UP));
@@ -403,33 +627,295 @@ static int sdhc_rtl87x3g_enable_interrupt_pin(const struct device *dev)
 					    GPIO_INT_LEVEL_LOW);
 }
 
-static int sdhc_rtl87x3g_disable_interrupt_pin(const struct device *dev)
+static int sdhc_rtl87x3g_release_interrupt_pin(const struct device *dev)
 {
-	LOG_DBG("[%s]", __func__);
 	const struct sdhc_rtl87x3g_config *config = dev->config;
 	int ret;
+
+	if (config->int_gpio.port == NULL) {
+		return 0;
+	}
 
 	ret = gpio_pin_configure(config->int_gpio.port, config->int_gpio.pin, GPIO_DISCONNECTED);
 	if (ret < 0) {
 		return ret;
 	}
 
-	ret = gpio_pin_interrupt_configure(config->int_gpio.port, config->int_gpio.pin,
-					   GPIO_INT_DISABLE);
+	return gpio_pin_interrupt_configure(config->int_gpio.port, config->int_gpio.pin,
+					    GPIO_INT_DISABLE);
+}
+
+/* Route the card interrupt the way the current bus width detects it: the int gpio
+ * on a 4-bit bus, DAT1 on a 1-bit one. Idempotent, so just call it again.
+ */
+static int sdhc_rtl87x3g_sdio_int_sync(const struct device *dev, const char *who)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	bool armed = data->sdio_int_en && !data->sdio_int_masked;
+	bool on_gpio = armed && data->bus_width == 4;
+	bool on_dat1 = armed && data->bus_width == 1;
+	int ret;
+
+	/* Writing these with the clock gated hangs the bus, so an interrupt armed
+	 * before bring-up waits for driver_init() to call this again.
+	 */
+	if (data->initialized) {
+		SDIO_ClearINTPendingBit(sdio_base, SDIO_INT_CARD);
+		SDIO_INTStatusConfig(sdio_base, SDIO_INT_CARD, on_dat1 ? ENABLE : DISABLE);
+		SDIO_INTConfig(sdio_base, SDIO_INT_CARD, on_dat1 ? ENABLE : DISABLE);
+	}
+
+	if (on_gpio) {
+		ret = sdhc_rtl87x3g_enable_interrupt_pin(dev);
+		if (ret < 0) {
+			LOG_ERR("%s: cannot arm the card interrupt on a 4 bit bus (%d)", who, ret);
+		}
+
+		return ret;
+	}
+
+	ret = sdhc_rtl87x3g_release_interrupt_pin(dev);
 	if (ret < 0) {
 		return ret;
 	}
 
-	return pinctrl_apply_state(config->pcfg, PINCTRL_STATE_INTERRUPT);
+	/* Hands D1 back to DAT1; boards without this state keep the pads they have. */
+	ret = sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_INTERRUPT, who);
+
+	return (ret == -ENOENT) ? 0 : ret;
+}
+
+/* Read card presence off the detect pin. Side-effect free: data->card_present is
+ * owned by the detect work handler.
+ */
+static int sdhc_rtl87x3g_detect_read(const struct device *dev)
+{
+	const struct sdhc_rtl87x3g_config *config = dev->config;
+	int present;
+
+	present = gpio_pin_get_dt(&config->detect_gpio);
+
+	if (present < 0) {
+		LOG_ERR("Failed to read detect gpio (%d)", present);
+		return present;
+	}
+
+	return present ? 1 : 0;
+}
+
+static bool sdhc_rtl87x3g_detect_available(const struct device *dev)
+{
+	const struct sdhc_rtl87x3g_config *config = dev->config;
+
+	return config->detect_gpio.port != NULL;
+}
+
+static bool sdhc_rtl87x3g_card_removed(const struct device *dev)
+{
+	int val;
+
+	/* No detect pin: removal is unsupported, so never fail a transfer for it. */
+	if (!sdhc_rtl87x3g_detect_available(dev)) {
+		return false;
+	}
+
+	val = sdhc_rtl87x3g_detect_read(dev);
+	if (val < 0) {
+		return true;
+	}
+
+	return val != 1;
+}
+
+static int sdhc_rtl87x3g_detect_arm(const struct device *dev, bool inserted)
+{
+	const struct sdhc_rtl87x3g_config *config = dev->config;
+	int ret;
+
+	ret = gpio_pin_interrupt_configure(config->detect_gpio.port, config->detect_gpio.pin,
+					   inserted ? GPIO_INT_LEVEL_INACTIVE
+						    : GPIO_INT_LEVEL_ACTIVE);
+
+	return ret;
+}
+
+/* Put the source clock and sampling delay back on the pinned enumeration pair.
+ * Identification always runs on it, whether or not a tuned delay is on hand.
+ */
+static void sdhc_rtl87x3g_tuning_unclaim_src(const struct device *dev)
+{
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	data->src_follows_bus = false;
+	data->bus_delay = SDHC_BUS_DELAY_DEFAULT;
+}
+
+/* The tuned delay belongs to the card it was measured on, so drop it on removal
+ * and let the next card tune from scratch.
+ */
+static void sdhc_rtl87x3g_tuning_invalidate(const struct device *dev)
+{
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	data->tuned = false;
+	sdhc_rtl87x3g_tuning_unclaim_src(dev);
+}
+
+/* Publish one card presence transition to the consumer. */
+static void sdhc_rtl87x3g_detect_report(const struct device *dev, bool present)
+{
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	int source = present ? SDHC_INT_INSERTED : SDHC_INT_REMOVED;
+
+	if (!present) {
+		sdhc_rtl87x3g_tuning_invalidate(dev);
+	}
+
+	data->card_present = present;
+
+	LOG_WRN("SD card %s", present ? "inserted" : "removed");
+
+	if (data->cb && (data->detect_sources & source)) {
+		data->cb(dev, source, data->user_data);
+	}
+}
+
+/* Re-arm the detect pin for the opposite transition and report the plug event.
+ * Deferred to a work item: arming busy waits on a debounced pin.
+ */
+static void sdhc_rtl87x3g_detect_work_handler(struct k_work *work)
+{
+	struct sdhc_rtl87x3g_data *data = CONTAINER_OF(work, struct sdhc_rtl87x3g_data, detect_work);
+	const struct device *dev = data->dev;
+	bool was_present = data->card_present;
+	int val;
+
+	val = sdhc_rtl87x3g_detect_read(dev);
+	if (val < 0) {
+		/* The gpio callback disabled the pin, re-arm for the last known
+		 * state rather than going deaf for good.
+		 */
+		sdhc_rtl87x3g_detect_arm(dev, was_present);
+		return;
+	}
+
+	/* Reading an SDIO register with the clock gated hangs the bus, and
+	 * data->initialized tracks clock_control_on().
+	 */
+	if (data->initialized) {
+		if (k_mutex_lock(&data->s_request_mutex, K_MSEC(50)) == 0) {
+			sdhc_rtl87x3g_reset(dev);
+			k_mutex_unlock(&data->s_request_mutex);
+		}
+	}
+
+	/* Also re-enables the pin that the gpio callback disabled. */
+	sdhc_rtl87x3g_detect_arm(dev, val == 1);
+
+	/* Back at the level we started from means the line changed twice: a swap
+	 * while this was queued, so replay the transition the consumer missed.
+	 */
+	if (was_present == (val == 1)) {
+		sdhc_rtl87x3g_detect_report(dev, !was_present);
+	}
+
+	sdhc_rtl87x3g_detect_report(dev, val == 1);
+}
+
+static void sdhc_detect_gpio_cb_func(const struct device *port, struct gpio_callback *gpio_cb,
+				     uint32_t pins)
+{
+	struct sdhc_rtl87x3g_data *data =
+		CONTAINER_OF(gpio_cb, struct sdhc_rtl87x3g_data, detect_gpio_cb);
+	const struct sdhc_rtl87x3g_config *config = data->dev->config;
+
+	ARG_UNUSED(port);
+	ARG_UNUSED(pins);
+
+	/* Level triggered (the only kind that wakes this SoC from DLPS), so
+	 * silence the line here or the interrupt re-enters immediately.
+	 */
+	gpio_pin_interrupt_configure(config->detect_gpio.port, config->detect_gpio.pin,
+				     GPIO_INT_DISABLE);
+
+	k_work_submit(&data->detect_work);
+}
+
+static int sdhc_rtl87x3g_enable_detect_interrupt(const struct device *dev, int sources)
+{
+	const struct sdhc_rtl87x3g_config *config = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	int prev;
+	int val;
+	int ret;
+
+	if (config->detect_gpio.port == NULL) {
+		LOG_ERR("Card detect interrupt requires detect-gpios, this board's card is "
+			"fixed and must not be removed");
+		return -ENOTSUP;
+	}
+
+	val = sdhc_rtl87x3g_detect_read(dev);
+	if (val < 0) {
+		return val;
+	}
+
+	data->card_present = (val == 1);
+	prev = data->detect_sources;
+	data->detect_sources = sources & (SDHC_INT_INSERTED | SDHC_INT_REMOVED);
+
+	ret = sdhc_rtl87x3g_detect_arm(dev, data->card_present);
+	if (ret < 0) {
+		LOG_ERR("Failed to enable detect gpio interrupt (%d)", ret);
+		data->detect_sources = prev;
+		return ret;
+	}
+
+	return 0;
+}
+
+static int sdhc_rtl87x3g_disable_detect_interrupt(const struct device *dev, int sources)
+{
+	const struct sdhc_rtl87x3g_config *config = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	int ret;
+
+	if (config->detect_gpio.port == NULL) {
+		LOG_ERR("Card detect interrupt requires detect-gpios");
+		return -ENOTSUP;
+	}
+
+	data->detect_sources &= ~(sources & (SDHC_INT_INSERTED | SDHC_INT_REMOVED));
+
+	if (data->detect_sources != 0) {
+		/* The other detect source is still in use, keep the gpio armed. */
+		return 0;
+	}
+
+	ret = gpio_pin_interrupt_configure(config->detect_gpio.port, config->detect_gpio.pin,
+					   GPIO_INT_DISABLE);
+	if (ret < 0) {
+		LOG_ERR("Failed to disable detect gpio interrupt (%d)", ret);
+		return ret;
+	}
+
+	return 0;
 }
 
 static int sdhc_rtl87x3g_send_wait_cmd(const struct device *dev, T_SDH_CMD_CFG *sdh_cmd, uint32_t timeout_ms)
 {
 	const struct sdhc_rtl87x3g_config *cfg = dev->config;
 	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	int ret;
 
 	SDH_SendCommand(sdio_base, sdh_cmd);
-	if (SDH_WaitCmdLineIdle(sdio_base, timeout_ms)) {
+	ret = SDH_WaitCmdLineIdle(dev, timeout_ms);
+	if (ret == -ENODEV) {
+		return -ENODEV;
+	}
+	if (ret) {
 		return -ETIMEDOUT;
 	}
 
@@ -440,9 +926,14 @@ static int sdhc_rtl87x3g_send_wait_cmd_data(const struct device *dev, T_SDH_CMD_
 {
 	const struct sdhc_rtl87x3g_config *cfg = dev->config;
 	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	int ret;
 
 	SDH_SendCommand(sdio_base, sdh_cmd);
-	if (SDH_WaitCmdDatComplete(dev, timeout_ms)) {
+	ret = SDH_WaitCmdDatComplete(dev, timeout_ms);
+	if (ret == -ENODEV) {
+		return -ENODEV;
+	}
+	if (ret) {
 		return -ETIMEDOUT;
 	}
 
@@ -474,10 +965,12 @@ static void sdhc_rtl87x3g_set_src_pll1_100m(SDIO_TypeDef *sdio_base,
 {
 	CLKRequestType clk_type = (sdio_base == SDIO0) ? CLOCK_SDIO0 : CLOCK_SDIO1;
 
+	uint32_t actual_mhz = 0;
+
 	clk_register_pre_hook(clk_type, 200);
 	RCC_SDIOClockConfig(sdio_base, SDIO_CLOCK_SOURCE_PLL1, SDIO_CLK_DIV_2);
-	clk_register_post_hook(clk_type, 200, &data->src_clock);
-	data->src_clock = data->src_clock / 2 * 1000000;
+	clk_register_post_hook(clk_type, 200, &actual_mhz);
+	data->src_clock = actual_mhz / 2 * 1000000;
 }
 
 /* Switch the SDIO source clock to the fixed 40MHz source. */
@@ -486,17 +979,23 @@ static void sdhc_rtl87x3g_set_src_40m(SDIO_TypeDef *sdio_base, struct sdhc_rtl87
 {
 	CLKRequestType clk_type = (sdio_base == SDIO0) ? CLOCK_SDIO0 : CLOCK_SDIO1;
 
+	uint32_t actual_mhz = 0;
+
 	clk_register_pre_hook(clk_type, 40);
 	RCC_SDIOClockConfig(sdio_base, SDIO_CLOCK_SOURCE_40MHZ, SDIO_CLK_DIV_1);
-	clk_register_post_hook(clk_type, post_mhz, &data->src_clock);
-	data->src_clock = data->src_clock * 1000000;
+	clk_register_post_hook(clk_type, post_mhz, &actual_mhz);
+
+	/* post_mhz 0 drops the request and the hook reports 0 back, but the mux is
+	 * on the 40MHz source either way.
+	 */
+	data->src_clock = (post_mhz == 0) ? SDHC_SRC_CLOCK_40M : actual_mhz * 1000000;
 }
 
-/* Re-derive the bus clock divider from the current source clock so the bus
- * clock stays as close as possible to its previous value (bus = src / (2 * div)).
+/* Re-derive the divider so the bus clock stays as close as possible to its
+ * previous value (bus = src / (2 * div)).
  */
 static void sdhc_rtl87x3g_reselect_bus_clock(SDIO_TypeDef *sdio_base,
-					     struct sdhc_rtl87x3g_data *data)
+					     struct sdhc_rtl87x3g_data *data, const char *who)
 {
 	uint32_t prev_bus_clock = data->bus_clock;
 	uint32_t best_diff = UINT32_MAX;
@@ -515,6 +1014,78 @@ static void sdhc_rtl87x3g_reselect_bus_clock(SDIO_TypeDef *sdio_base,
 
 	SDIO_SetClock(sdio_base, div_params[div_idx]);
 	data->bus_clock = (uint32_t)(data->src_clock / (div_values[div_idx] << 1));
+
+	if (data->bus_clock != prev_bus_clock) {
+		LOG_INF("bus clk %u -> %u Hz, div %u, delay %u (%s)", prev_bus_clock,
+			data->bus_clock, div_values[div_idx], data->bus_delay, who);
+	}
+}
+
+/* PLL1 divides down to the high bus clocks, 40MHz is cheaper for the low ones. */
+static uint32_t sdhc_rtl87x3g_src_clock_for(uint32_t bus_clock)
+{
+	return (bus_clock > SDHC_SRC_CLOCK_PLL1_MIN_BUS) ? SDHC_SRC_CLOCK_100M
+							 : SDHC_SRC_CLOCK_40M;
+}
+
+/* Request want_src from the clock driver, without touching the controller.
+ * want_src 0 drops the request, for a bus that is going away.
+ */
+static void sdhc_rtl87x3g_request_src_clock(const struct device *dev, uint32_t want_src,
+					    const char *who)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	uint32_t prev_src_clock = data->src_clock;
+	bool prev_requested = data->src_requested;
+
+	if (want_src == SDHC_SRC_CLOCK_100M) {
+		sdhc_rtl87x3g_set_src_pll1_100m(sdio_base, data);
+	} else {
+		sdhc_rtl87x3g_set_src_40m(sdio_base, data, want_src == 0 ? 0 : 40);
+	}
+
+	data->src_requested = (want_src != 0);
+
+	if (data->src_clock != prev_src_clock || data->src_requested != prev_requested) {
+		LOG_INF("src clk %u -> %u Hz%s, delay %u (%s)", prev_src_clock, data->src_clock,
+			data->src_requested ? "" : " (request dropped)", data->bus_delay, who);
+	}
+}
+
+/* Move the controller onto want_src, keeping the bus clock as close as possible
+ * to its current value.
+ */
+static void sdhc_rtl87x3g_apply_src_clock(const struct device *dev, uint32_t want_src,
+					  const char *who)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+
+	/* src_clock alone cannot decide this: a dropped request leaves it on 40MHz. */
+	if (want_src == 0 ? !data->src_requested
+			  : (data->src_requested && data->src_clock == want_src)) {
+		return;
+	}
+
+	/* Switching the source under a running bus clock hangs the bus. Touching
+	 * the controller at all needs the peripheral clock, so before
+	 * driver_init() only the source itself gets requested.
+	 */
+	if (data->initialized) {
+		SDH_ClockCmd(sdio_base, DISABLE);
+	}
+
+	sdhc_rtl87x3g_request_src_clock(dev, want_src, who);
+
+	/* The divider is relative to the source. The bus stays gated: every caller
+	 * sits outside a transaction, and do_transaction() un-gates on its own.
+	 */
+	if (data->initialized && want_src != 0) {
+		sdhc_rtl87x3g_reselect_bus_clock(sdio_base, data, who);
+	}
 }
 
 static int sdhc_rtl87x3g_do_transaction(const struct device *dev, struct sdhc_command *cmd,
@@ -528,20 +1099,26 @@ static int sdhc_rtl87x3g_do_transaction(const struct device *dev, struct sdhc_co
 	T_SDH_DATA_CFG sdh_data;
 	T_SDH_CMD_CFG sdh_cmd;
 
-	if (dev_data->sdio_int_en && dev_data->bus_width == 4) {
-		sdhc_rtl87x3g_disable_interrupt_pin(dev);
+	/* The bus needs D1 back for the command, and a report queued now would
+	 * race the clock being gated below.
+	 */
+	if (dev_data->sdio_int_en) {
+		dev_data->sdio_int_masked = true;
+		(void)sdhc_rtl87x3g_sdio_int_sync(dev, "cmd-start");
 	}
 
 	/* Clear any error latched by a previous transaction. */
 	dev_data->sdio_err_status = 0;
 	dev_data->recovery_failed = false;
 
-	if (!(cmd->opcode == MMC_SEND_OP_COND && dev_data->src_clock != 100000000)) {
-		SDH_ClockCmd(sdio_base, ENABLE);
-		if (SDH_WaitCmdLineIdle(sdio_base, cmd->timeout_ms)) {
-			ret = -ETIMEDOUT;
-			goto recover;
-		}
+	SDH_ClockCmd(sdio_base, ENABLE);
+	ret = SDH_WaitCmdLineIdle(dev, cmd->timeout_ms);
+	if (ret == -ENODEV) {
+		goto recover;
+	}
+	if (ret) {
+		ret = -ETIMEDOUT;
+		goto recover;
 	}
 
 	sdh_cmd.cmd = cmd->opcode;
@@ -601,22 +1178,6 @@ static int sdhc_rtl87x3g_do_transaction(const struct device *dev, struct sdhc_co
 		sdh_cmd.cmd_idx_check = DISABLE;
 		sdh_cmd.cmd_crc_check = DISABLE;
 		sdh_cmd.resp_len = SD_RSP_LEN_48;
-
-		/* Set src clk 100MHz */
-		if (dev_data->src_clock != 100000000) {
-			SDH_BusDelaySel(sdio_base, SDIO_BusWide_1b, 0xf);
-			SDH_ClockCmd(sdio_base, DISABLE);
-
-			sdhc_rtl87x3g_set_src_pll1_100m(sdio_base, dev_data);
-			sdhc_rtl87x3g_reselect_bus_clock(sdio_base, dev_data);
-
-			SDH_ClockCmd(sdio_base, ENABLE);
-
-			if (SDH_WaitCmdLineIdle(sdio_base, cmd->timeout_ms)) {
-				ret = -ETIMEDOUT;
-				break;
-			}
-		}
 
 		ret = sdhc_rtl87x3g_send_wait_cmd(dev, &sdh_cmd, cmd->timeout_ms);
 		if (ret) {
@@ -678,22 +1239,10 @@ static int sdhc_rtl87x3g_do_transaction(const struct device *dev, struct sdhc_co
 
 		ret = sdhc_rtl87x3g_send_wait_check_cmd(dev, &sdh_cmd, cmd->timeout_ms);
 		if (ret) {
-			goto cmd3_exit;
+			break;
 		}
 
 		cmd->response[0] = SDIO_GetResponse(sdio_base, SDH_RSP0);
-cmd3_exit:
-		/* Set src clk 40MHz */
-		if (dev_data->src_clock != 40000000) {
-			SDH_BusDelaySel(sdio_base, SDIO_BusWide_1b, 2);
-			SDH_ClockCmd(sdio_base, DISABLE);
-
-			sdhc_rtl87x3g_set_src_40m(sdio_base, dev_data, 40);
-			sdhc_rtl87x3g_reselect_bus_clock(sdio_base, dev_data);
-
-			SDH_ClockCmd(sdio_base, ENABLE);
-		}
-
 		break;
 	case SD_APP_SEND_OP_COND:
 		sdh_cmd.cmd = SD_APP_SEND_OP_COND;
@@ -983,7 +1532,7 @@ recover:
 		ret = -EIO;
 	}
 
-	if (!dev_data->tuning && data != NULL &&
+	if (ret != -ENODEV && !dev_data->tuning && data != NULL &&
 	    ((ret != 0 && ret != -ENOTSUP) || (blk_io && dev_data->sdio_err_status != 0))) {
 		if (ret == 0) {
 			ret = -EIO;
@@ -994,33 +1543,35 @@ recover:
 		}
 	}
 
-	SDH_ClockCmd(sdio_base, DISABLE);
-
-	if (dev_data->sdio_int_en && dev_data->bus_width == 4) {
-		sdhc_rtl87x3g_enable_interrupt_pin(dev);
+	/* This command is what serviced the card, so let the interrupt back in. */
+	if (dev_data->sdio_int_en) {
+		dev_data->sdio_int_masked = false;
+		(void)sdhc_rtl87x3g_sdio_int_sync(dev, "cmd-done");
 	}
+
+	SDH_ClockCmd(sdio_base, DISABLE);
 
 	return ret;
 }
 
+/* Enumeration runs pinned to PLL1 100MHz with SDHC_BUS_DELAY_DEFAULT, the pair
+ * CMD1 used to switch to mid-enumeration. Once tuning has measured a delay it
+ * only holds for the source it was measured on, so the source follows the bus.
+ */
+static uint32_t sdhc_rtl87x3g_want_src_clock(const struct device *dev, uint32_t bus_clock)
+{
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	return data->src_follows_bus ? sdhc_rtl87x3g_src_clock_for(bus_clock)
+				     : SDHC_SRC_CLOCK_100M;
+}
+
 static int sdhc_rtl87x3g_set_clk_src(const struct device *dev, uint32_t clk)
 {
-	const struct sdhc_rtl87x3g_config *cfg = dev->config;
-	struct sdhc_rtl87x3g_data *data = dev->data;
-	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	/* clk 0 gates the bus, so release the source clock request with it. */
+	sdhc_rtl87x3g_apply_src_clock(dev, clk ? sdhc_rtl87x3g_want_src_clock(dev, clk) : 0,
+				      clk ? "set-io" : "set-io-gate");
 
-	if (clk == 0) {
-		/* Set pll1 clk 0MHz */
-		sdhc_rtl87x3g_set_src_40m(sdio_base, data, 0);
-	} else if (clk > 20000000) {
-		/* Set pll1 clk 100MHz */
-		sdhc_rtl87x3g_set_src_pll1_100m(sdio_base, data);
-	} else {
-		/* Set src clk 40MHz */
-		sdhc_rtl87x3g_set_src_40m(sdio_base, data, 40);
-	}
-
-	LOG_DBG("SDHC %s src clk freq is %d", dev->name, data->src_clock);
 	return 0;
 }
 
@@ -1080,17 +1631,26 @@ static int sdhc_rtl87x3g_driver_init(const struct device *dev)
 		SDH_BusDelaySel(sdio_base, data->bus_width == 1 ? SDIO_BusWide_1b : SDIO_BusWide_4b, data->bus_delay);
 
 		data->initialized = true;
+
+		/* Now that the clock runs, apply a card interrupt a consumer
+		 * enabled before bring-up.
+		 */
+		(void)sdhc_rtl87x3g_sdio_int_sync(dev, "init");
 	}
 	return 0;
 }
 
+/* Idempotent: a forced disk CTRL_DEINIT can follow the unmount's own one. */
 static int sdhc_rtl87x3g_driver_deinit(const struct device *dev)
 {
 	const struct sdhc_rtl87x3g_config *cfg = dev->config;
 	struct sdhc_rtl87x3g_data *data = dev->data;
 
-	clock_control_off(RTL87X3G_CLOCK_CONTROLLER, (clock_control_subsys_t)&cfg->clkid);
-	data->initialized = false;
+	if (data->initialized) {
+		clock_control_off(RTL87X3G_CLOCK_CONTROLLER, (clock_control_subsys_t)&cfg->clkid);
+		data->initialized = false;
+	}
+
 	return 0;
 }
 
@@ -1115,18 +1675,19 @@ static int sdhc_rtl87x3g_set_io(const struct device *dev, struct sdhc_io *ios)
 	/* Toggle card power supply */
 	if ((data->power_mode != ios->power_mode)) {
 		if (ios->power_mode == SDHC_POWER_OFF) {
-			if (cfg->pwr_gpio.port) {
-				gpio_pin_set_dt(&cfg->pwr_gpio, 0);
-			}
+			(void)sdhc_rtl87x3g_release_interrupt_pin(dev);
+			sdhc_rtl87x3g_pwr_set(dev, 0, "bus-off");
+			sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_BUS_OFF, "bus-off");
 
-			pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_BUS_OFF);
+			/* The card re-identifies after this, so go back to the
+			 * enumeration pair. A tuned delay is kept: the same card
+			 * can pick it up again without sweeping.
+			 */
+			sdhc_rtl87x3g_tuning_unclaim_src(dev);
 		} else if (ios->power_mode == SDHC_POWER_ON) {
-			if (cfg->pwr_gpio.port) {
-				gpio_pin_set_dt(&cfg->pwr_gpio, 1);
-			}
-
-			pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_DEFAULT);
-			pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_INTERRUPT);
+			sdhc_rtl87x3g_pwr_set(dev, 1, "bus-on");
+			sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_DEFAULT, "bus-on");
+			(void)sdhc_rtl87x3g_sdio_int_sync(dev, "bus-on");
 		}
 
 		data->power_mode = ios->power_mode;
@@ -1149,6 +1710,7 @@ static int sdhc_rtl87x3g_set_io(const struct device *dev, struct sdhc_io *ios)
 		if (data->bus_clock != (uint32_t)ios->clock) {
 			static int8_t clk_values_last =
 				sizeof(div_values) / sizeof(div_values[0]) - 1;
+			uint32_t prev_bus_clock = data->bus_clock;
 
 			/* Try setting new clock */
 			/* output clk is half of divided clk, so double the desired output clk */
@@ -1184,8 +1746,12 @@ static int sdhc_rtl87x3g_set_io(const struct device *dev, struct sdhc_io *ios)
 					((uint32_t)((data->src_clock) / (div_values[i + 1]))) >> 1;
 			}
 
-			LOG_DBG("Bus clock set to %d Hz, div_values=%d, div_params=0x%x",
-				data->bus_clock, div_values[i + 1], div_params[i + 1]);
+			if (data->bus_clock != prev_bus_clock) {
+				LOG_INF("bus clk %u -> %u Hz, div %u, src %u Hz, delay %u "
+					"(set-io, asked %u Hz)",
+					prev_bus_clock, data->bus_clock, div_values[i + 1],
+					data->src_clock, data->bus_delay, (uint32_t)ios->clock);
+			}
 		}
 
 		if (ios->bus_width) {
@@ -1208,9 +1774,18 @@ static int sdhc_rtl87x3g_set_io(const struct device *dev, struct sdhc_io *ios)
 				LOG_DBG("Bus width set to %d bit", bus_width);
 
 				data->bus_width = bus_width;
+
+				/* The card interrupt is detected differently on
+				 * each width, so re-route it.
+				 */
+				(void)sdhc_rtl87x3g_sdio_int_sync(dev, "bus-width");
 			}
 		}
 	} else {
+		if (data->bus_clock != 0) {
+			LOG_INF("bus clk %u -> 0 Hz (set-io)", data->bus_clock);
+		}
+
 		sdhc_rtl87x3g_driver_deinit(dev);
 		data->bus_clock = (uint32_t)ios->clock;
 	}
@@ -1256,9 +1831,18 @@ static int sdhc_rtl87x3g_request(const struct device *dev, struct sdhc_command *
 	int retries = (int)(cmd->retries + 1);
 	int ret = 0;
 
+	if (cmd->opcode != SD_GO_IDLE_STATE && sdhc_rtl87x3g_card_removed(dev)) {
+		return -ENODEV;
+	}
+
 	if (k_mutex_lock(&dev_data->s_request_mutex, K_MSEC(cmd->timeout_ms)) != 0) {
 		return -ETIMEDOUT;
 	}
+
+	/* A transfer sleeps while waiting on the card, which lets the idle thread
+	 * run, so hold DLPS off until the command is done.
+	 */
+	sdhc_rtl87x3g_dlps_block();
 
 	do {
 		ret = sdhc_rtl87x3g_do_transaction(dev, cmd, data);
@@ -1269,12 +1853,20 @@ static int sdhc_rtl87x3g_request(const struct device *dev, struct sdhc_command *
 		if (dev_data->recovery_failed) {
 			break;
 		}
+		/* Card pulled mid-retry: further attempts can only fail, and
+		 * they keep this mutex from the detect work handler.
+		 */
+		if (sdhc_rtl87x3g_card_removed(dev)) {
+			ret = -ENODEV;
+			break;
+		}
 	} while (--retries);
 
 	if (ret) {
 		LOG_ERR("SDHC send command %d error %d", cmd->opcode, ret);
 	}
 
+	sdhc_rtl87x3g_dlps_unblock();
 	k_mutex_unlock(&dev_data->s_request_mutex);
 	return ret;
 }
@@ -1306,7 +1898,14 @@ static int sdhc_rtl87x3g_reset(const struct device *dev)
  */
 static int sdhc_rtl87x3g_get_card_present(const struct device *dev)
 {
-	return 1;
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+
+	if (cfg->detect_gpio.port == NULL) {
+		/* No detect pin: removal is unsupported, so the card is always there. */
+		return 1;
+	}
+
+	return sdhc_rtl87x3g_detect_read(dev);
 }
 
 /*
@@ -1316,8 +1915,15 @@ static int sdhc_rtl87x3g_card_busy(const struct device *dev)
 {
 	LOG_DBG("[%s]", __func__);
 	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
 	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
-	uint32_t status = sdio_base->PRESENT_STATE;
+	uint32_t status;
+
+	if (!data->initialized) {
+		return -EIO;
+	}
+
+	status = sdio_base->PRESENT_STATE;
 
 	return (status & SDIO_FLAG_CMD_INHIBIT) || (status & SDIO_FLAG_CMD_DAT_INHIBIT);
 }
@@ -1332,6 +1938,34 @@ static int sdhc_rtl87x3g_get_host_props(const struct device *dev, struct sdhc_ho
 
 	memcpy(props, &cfg->props, sizeof(struct sdhc_host_props));
 	return 0;
+}
+
+/* Hand the source clock over to the bus clock and settle on it, before either
+ * sweeping delays or re-applying a tuned one. See sdhc_rtl87x3g_want_src_clock().
+ */
+static void sdhc_rtl87x3g_tuning_claim_src(const struct device *dev)
+{
+	struct sdhc_rtl87x3g_data *data = dev->data;
+
+	data->src_follows_bus = true;
+
+	sdhc_rtl87x3g_apply_src_clock(dev, sdhc_rtl87x3g_want_src_clock(dev, data->bus_clock),
+				      "tuning");
+}
+
+/* Re-apply the delay a previous pass measured, for a card that stayed put across
+ * a bus off. The source it was measured on comes back with it.
+ */
+static void sdhc_rtl87x3g_tuning_reapply(const struct device *dev, uint32_t sdh_bus_width)
+{
+	const struct sdhc_rtl87x3g_config *cfg = dev->config;
+	struct sdhc_rtl87x3g_data *data = dev->data;
+	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+
+	sdhc_rtl87x3g_tuning_claim_src(dev);
+
+	data->bus_delay = data->tuned_bus_delay;
+	SDH_BusDelaySel(sdio_base, sdh_bus_width, data->bus_delay);
 }
 
 /*
@@ -1349,10 +1983,15 @@ void sdhc_rtl87x3g_ds_tuning(const struct device *dev, int try_ds_func(void *dat
 	uint32_t err_int_status;
 
 	if (data->tuned) {
-		SDH_BusDelaySel(sdio_base, sdh_bus_width, data->bus_delay);
+		sdhc_rtl87x3g_tuning_reapply(dev, sdh_bus_width);
 
 		return;
 	}
+
+	/* Tuning owns the sampling point from here on, so hand the source clock
+	 * back to the bus clock before measuring the delay against it.
+	 */
+	sdhc_rtl87x3g_tuning_claim_src(dev);
 
 	/* Gate off do_transaction's recovery for the probes below. */
 	data->tuning = true;
@@ -1380,11 +2019,18 @@ void sdhc_rtl87x3g_ds_tuning(const struct device *dev, int try_ds_func(void *dat
 
 	data->tuning = false;
 
+	/* SDH_BusDelaySel() would silently drop the out of range 16. */
+	if (bus_delay > 15) {
+		LOG_ERR("default speed tuning: no delay worked, falling back to 0");
+		bus_delay = 0;
+	}
+
 	printk("default speed tuning: bus_delay = %d src_clock=%d bus_clock=%d\n", bus_delay, data->src_clock, data->bus_clock);
 
 	SDH_BusDelaySel(sdio_base, sdh_bus_width, bus_delay);
 
 	data->bus_delay = bus_delay;
+	data->tuned_bus_delay = bus_delay;
 }
 
 /*
@@ -1409,10 +2055,15 @@ void sdhc_rtl87x3g_hs_tuning(const struct device *dev, int try_hs_func(void *dat
 	uint8_t fail_min_delay_found = 0;
 
 	if (data->tuned) {
-		SDH_BusDelaySel(sdio_base, sdh_bus_width, data->bus_delay);
+		sdhc_rtl87x3g_tuning_reapply(dev, sdh_bus_width);
 
 		return;
 	}
+
+	/* Tuning owns the sampling point from here on, so hand the source clock
+	 * back to the bus clock before measuring the delay against it.
+	 */
+	sdhc_rtl87x3g_tuning_claim_src(dev);
 
 	/* Gate off do_transaction's recovery for the probes below. */
 	data->tuning = true;
@@ -1452,6 +2103,12 @@ void sdhc_rtl87x3g_hs_tuning(const struct device *dev, int try_hs_func(void *dat
 		printk(" %d", delay_fail_cnt[delay]);
 	}
 	printk("\n");
+
+	/* No failure to move away from, and the average below would divide by 0. */
+	if (fail_cnt_all == 0) {
+		bus_delay = 8;
+		goto apply;
+	}
 
 	for (uint8_t delay = 0; delay <= 15; delay++) {
 		if (delay_fail_cnt[delay] != 0) {
@@ -1493,11 +2150,13 @@ void sdhc_rtl87x3g_hs_tuning(const struct device *dev, int try_hs_func(void *dat
 		}
 	}
 
+apply:
 	printk("high speed tuning: bus_delay = %d src_clock=%d bus_clock=%d\n", bus_delay, data->src_clock, data->bus_clock);
 
 	SDH_BusDelaySel(sdio_base, sdh_bus_width, bus_delay);
 
 	data->bus_delay = bus_delay;
+	data->tuned_bus_delay = bus_delay;
 
 	data->tuned = true;
 }
@@ -1514,76 +2173,117 @@ void sdhc_rtl87x3g_change_delay(const struct device *dev, uint8_t bus_width, uin
 	SDH_BusDelaySel(sdio_base, sdh_bus_width, delay);
 }
 
+static int sdhc_rtl87x3g_disable_interrupt(const struct device *dev, int sources);
+
 static int sdhc_rtl87x3g_enable_interrupt(const struct device *dev, sdhc_interrupt_cb_t callback,
 					  int sources, void *user_data)
 {
 	LOG_DBG("[%s] line%d", __func__, __LINE__);
 	struct sdhc_rtl87x3g_data *data = dev->data;
 	const struct sdhc_rtl87x3g_config *cfg = dev->config;
-	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
+	sdhc_interrupt_cb_t prev_cb = data->cb;
+	void *prev_user_data = data->user_data;
+	bool prev_sdio_int_en = data->sdio_int_en;
+	int stale;
 	int ret;
+
+	if (sources & ~(SDHC_INT_SDIO | SDHC_INT_INSERTED | SDHC_INT_REMOVED)) {
+		LOG_ERR("Enable interrupt fail. Only support SDHC_INT_SDIO, SDHC_INT_INSERTED and "
+			"SDHC_INT_REMOVED");
+		return -ENOTSUP;
+	}
+
+	if (sources == 0) {
+		return -EINVAL;
+	}
+
+	if ((sources & SDHC_INT_SDIO) && data->bus_width == 4 && cfg->int_gpio.port == NULL) {
+		LOG_ERR("Card interrupt on a 4 bit bus requires int-gpios");
+		return -ENOTSUP;
+	}
+
+	stale = ((data->sdio_int_en ? SDHC_INT_SDIO : 0) | data->detect_sources) & ~sources;
 
 	data->cb = callback;
 	data->user_data = user_data;
 
-	if (data->sdio_int_en) {
-		return 0;
+	if ((sources & SDHC_INT_SDIO) && !data->sdio_int_en) {
+		data->sdio_int_en = true;
+		data->sdio_int_masked = false;
+
+		ret = sdhc_rtl87x3g_sdio_int_sync(dev, "int-enable");
+		if (ret) {
+			LOG_ERR("Enable interrupt fail (%d)", ret);
+			goto rollback;
+		}
 	}
 
-	if (sources & SDHC_INT_SDIO) {
-		if (data->bus_width == 1) {
-			SDIO_ClearINTPendingBit(sdio_base, SDIO_INT_CARD);
-			SDIO_INTStatusConfig(sdio_base, SDIO_INT_CARD, ENABLE);
-			SDIO_INTConfig(sdio_base, SDIO_INT_CARD, ENABLE);
-			data->sdio_int_en = true;
-		} else {
-			ret = sdhc_rtl87x3g_enable_interrupt_pin(dev);
-			if (ret) {
-				LOG_ERR("Enable interrupt fail. int-gpio should be configured in 4 "
-					"bit mode");
-				return -EIO;
-			}
-			data->sdio_int_en = true;
+	if (sources & (SDHC_INT_INSERTED | SDHC_INT_REMOVED)) {
+		ret = sdhc_rtl87x3g_enable_detect_interrupt(dev, sources);
+		if (ret) {
+			goto rollback;
 		}
+	}
 
-	} else {
-		LOG_ERR("Enable interrupt fail. Only support SDHC_INT_SDIO");
-		return -ENOTSUP;
+	if (stale != 0) {
+		ret = sdhc_rtl87x3g_disable_interrupt(dev, stale);
+		if (ret) {
+			return ret;
+		}
 	}
 
 	return 0;
+
+rollback:
+	data->cb = prev_cb;
+	data->user_data = prev_user_data;
+
+	if (data->sdio_int_en != prev_sdio_int_en) {
+		data->sdio_int_en = prev_sdio_int_en;
+		(void)sdhc_rtl87x3g_sdio_int_sync(dev, "int-enable-rollback");
+	}
+
+	return ret;
 }
 
 static int sdhc_rtl87x3g_disable_interrupt(const struct device *dev, int sources)
 {
 	LOG_DBG("[%s] line%d", __func__, __LINE__);
 	struct sdhc_rtl87x3g_data *data = dev->data;
-	const struct sdhc_rtl87x3g_config *cfg = dev->config;
-	SDIO_TypeDef *sdio_base = (SDIO_TypeDef *)cfg->sdio_base;
 	int ret;
 
-	if (sources & SDHC_INT_SDIO) {
-		if (data->bus_width == 1) {
-			SDIO_ClearINTPendingBit(sdio_base, SDIO_INT_CARD);
-			SDIO_INTStatusConfig(sdio_base, SDIO_INT_CARD, DISABLE);
-			SDIO_INTConfig(sdio_base, SDIO_INT_CARD, DISABLE);
-			data->sdio_int_en = false;
-		} else {
-			ret = sdhc_rtl87x3g_disable_interrupt_pin(dev);
-			if (ret) {
-				LOG_ERR("dISable interrupt fail. interrupt pinctrl should be "
-					"configured in 4 bit mode");
-				return -EIO;
-			}
-			data->sdio_int_en = false;
-		}
-	} else {
-		LOG_ERR("Disable interrupt fail. Only support SDHC_INT_SDIO");
+	if (sources & ~(SDHC_INT_SDIO | SDHC_INT_INSERTED | SDHC_INT_REMOVED)) {
+		LOG_ERR("Disable interrupt fail. Only support SDHC_INT_SDIO, SDHC_INT_INSERTED and "
+			"SDHC_INT_REMOVED");
 		return -ENOTSUP;
 	}
 
-	data->cb = NULL;
-	data->user_data = NULL;
+	if (sources == 0) {
+		return -EINVAL;
+	}
+
+	if ((sources & SDHC_INT_SDIO) && data->sdio_int_en) {
+		data->sdio_int_en = false;
+
+		ret = sdhc_rtl87x3g_sdio_int_sync(dev, "int-disable");
+		if (ret) {
+			LOG_ERR("Disable interrupt fail (%d)", ret);
+			return -EIO;
+		}
+	}
+
+	if (sources & (SDHC_INT_INSERTED | SDHC_INT_REMOVED)) {
+		ret = sdhc_rtl87x3g_disable_detect_interrupt(dev, sources);
+		if (ret) {
+			return ret;
+		}
+	}
+
+	/* Only drop the callback once no interrupt source is left enabled. */
+	if (!data->sdio_int_en && data->detect_sources == 0) {
+		data->cb = NULL;
+		data->user_data = NULL;
+	}
 
 	return 0;
 }
@@ -1609,10 +2309,8 @@ static void sdio_rtl87x3g_isr(void *arg)
 
 	if (nor_int_status) {
 		if (nor_int_status & BIT8) {
-			if (data->cb) {
-				data->cb(dev, SDHC_INT_SDIO, data->user_data);
-			}
-			SDIO_ClearINTPendingBit(sdio_base, SDIO_INT_CARD);
+			/* Masks and clears the pending bit before queueing. */
+			sdhc_rtl87x3g_sdio_report(dev);
 		}
 	}
 
@@ -1638,38 +2336,96 @@ static int sdhc_rtl87x3g_init(const struct device *dev)
 
 	LOG_DBG("[%s] %s initializing line%d", __func__, dev->name, __LINE__);
 
+	data->pin_state = SDHC_PIN_STATE_UNSET;
+	data->pwr_level = SDHC_PWR_LEVEL_UNSET;
+
 	/* Set power GPIO high, so card starts powered */
 	if (cfg->pwr_gpio.port) {
-		ret = gpio_pin_configure_dt(&cfg->pwr_gpio, GPIO_OUTPUT_ACTIVE);
+		ret = gpio_pin_configure_dt(&cfg->pwr_gpio, GPIO_OUTPUT_INACTIVE);
 
 		if (ret) {
 			LOG_ERR("Failed to configure SDHC power pins");
 			return ret;
 		}
+
+		data->pwr_level = 0;
+#ifdef CONFIG_SDHC_RTL87X3G_PIN_LOG
+		DBG_DIRECT("[sdhc] pwr gpio configured inactive -> 0 (init)");
+#endif
 	}
 
 	/* Pin configuration */
 	RCC_SDIOClockConfig(sdio_base, SDIO_CLOCK_SOURCE_40MHZ, SDIO_CLK_DIV_1);
-	ret = pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_BUS_OFF);
+	ret = sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_BUS_OFF, "init");
 
 	if (ret < 0) {
-		ret = pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_DEFAULT);
+		ret = sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_DEFAULT, "init-fallback");
 		if (ret < 0) {
 			LOG_ERR("Failed to configure SDHC pins");
 			return ret;
 		}
-		pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_INTERRUPT);
+		sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_INTERRUPT, "init-fallback");
 	}
 
+	data->dev = dev;
+
 	if (cfg->int_gpio.port) {
-		gpio_init_callback(&sdio_int_gpio_cb, sdio_int_gpio_cb_func,
+		gpio_init_callback(&data->int_gpio_cb, sdio_int_gpio_cb_func,
 				   BIT(cfg->int_gpio.pin));
-		gpio_add_callback(cfg->int_gpio.port, &sdio_int_gpio_cb);
+		gpio_add_callback(cfg->int_gpio.port, &data->int_gpio_cb);
+	}
+
+	k_work_init(&data->sdio_work, sdhc_rtl87x3g_sdio_work_handler);
+
+	/* Card detect pin, the controller itself cannot detect plug in/out */
+	k_work_init(&data->detect_work, sdhc_rtl87x3g_detect_work_handler);
+
+	if (cfg->detect_gpio.port) {
+		/* dt_flags carries the active level, the pull and the
+		 * RTL87X3G_GPIO_INPUT_DEBOUNCE_MS() hardware debounce.
+		 */
+		ret = gpio_pin_configure(cfg->detect_gpio.port, cfg->detect_gpio.pin,
+					 cfg->detect_gpio.dt_flags | GPIO_INPUT);
+		if (ret) {
+			LOG_ERR("Failed to configure SDHC detect pin (%d)", ret);
+			return ret;
+		}
+
+		gpio_init_callback(&data->detect_gpio_cb, sdhc_detect_gpio_cb_func,
+				   BIT(cfg->detect_gpio.pin));
+		ret = gpio_add_callback(cfg->detect_gpio.port, &data->detect_gpio_cb);
+		if (ret) {
+			LOG_ERR("Failed to add SDHC detect callback (%d)", ret);
+			return ret;
+		}
+
+		ret = sdhc_rtl87x3g_detect_read(dev);
+		if (ret < 0) {
+			return ret;
+		}
+		data->card_present = (ret == 1);
+		LOG_DBG("SD card %s at boot", data->card_present ? "present" : "absent");
+	} else {
+		/* No detect pin: the card is fixed for good. Pulling it is unsupported,
+		 * nothing would tell the application when to re-mount the file system.
+		 */
+		LOG_WRN("%s has no detect-gpios, the card must not be removed", dev->name);
+		data->card_present = true;
 	}
 
 	data->initialized = false;
 
 	k_mutex_init(&data->s_request_mutex);
+
+#ifdef CONFIG_PM_DEVICE
+	/* The gate is shared by all instances, so register the check once. */
+	static bool pm_check_registered;
+
+	if (!pm_check_registered) {
+		power_check_cb_register(sdhc_rtl87x3g_pm_check);
+		pm_check_registered = true;
+	}
+#endif
 
 	return 0;
 }
@@ -1687,13 +2443,17 @@ static int sdhc_rtl87x3g_pm_action(const struct device *dev, enum pm_device_acti
 
 	switch (action) {
 	case PM_DEVICE_ACTION_SUSPEND:
+#ifdef CONFIG_SDHC_RTL87X3G_PIN_LOG
+		DBG_DIRECT("[sdhc] suspend: pwr_mode %u init %u pin %s pwr %d", data->power_mode,
+			   data->initialized, sdhc_pin_state_str(data->pin_state), data->pwr_level);
+#endif
 		if (data->initialized) {
 			SDIO_DLPSEnter(sdio_base, &data->store_buf);
 		}
 
 		if (data->power_mode == SDHC_POWER_ON) {
 			/* Move pins to sleep state */
-			err = pinctrl_apply_state(config->pcfg, PINCTRL_STATE_SLEEP);
+			err = sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_SLEEP, "suspend");
 			if ((err < 0) && (err != -ENOENT)) {
 				return err;
 			}
@@ -1701,22 +2461,30 @@ static int sdhc_rtl87x3g_pm_action(const struct device *dev, enum pm_device_acti
 
 		break;
 	case PM_DEVICE_ACTION_RESUME:
+#ifdef CONFIG_SDHC_RTL87X3G_PIN_LOG
+		DBG_DIRECT("[sdhc] resume: pwr_mode %u init %u pin %s pwr %d", data->power_mode,
+			   data->initialized, sdhc_pin_state_str(data->pin_state), data->pwr_level);
+#endif
 		if (data->initialized) {
 			(void)clock_control_on(RTL87X3G_CLOCK_CONTROLLER,
 						(clock_control_subsys_t)&config->clkid);
 
-			sdhc_rtl87x3g_set_clk_src(dev, data->bus_clock);
+			/* Suspend dropped the request, so re-issue it. The divider
+			 * needs no attention: SDIO_DLPSExit() below restores it.
+			 */
+			sdhc_rtl87x3g_request_src_clock(
+				dev, sdhc_rtl87x3g_want_src_clock(dev, data->bus_clock), "resume");
 		}
 
 		if (data->power_mode == SDHC_POWER_ON) {
 			/* Set pins to active state */
-			err = pinctrl_apply_state(config->pcfg, PINCTRL_STATE_DEFAULT);
+			err = sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_DEFAULT, "resume");
 			if (err < 0) {
 				return err;
 			}
 
 			if (!data->sdio_int_en) {
-				pinctrl_apply_state(config->pcfg, PINCTRL_STATE_INTERRUPT);
+				sdhc_rtl87x3g_pinctrl_apply(dev, PINCTRL_STATE_INTERRUPT, "resume");
 			}
 		}
 
@@ -1771,6 +2539,7 @@ static const struct sdhc_driver_api sdhc_api = {
 		.pcfg = PINCTRL_DT_DEV_CONFIG_GET(DT_DRV_INST(n)),                                 \
 		.pwr_gpio = GPIO_DT_SPEC_INST_GET_OR(n, pwr_gpios, {0}),                           \
 		.int_gpio = GPIO_DT_SPEC_INST_GET_OR(n, int_gpios, {0}),                           \
+		.detect_gpio = GPIO_DT_SPEC_INST_GET_OR(n, detect_gpios, {0}),                     \
 		.props = {.is_spi = false,                                                         \
 			  .f_max = DT_INST_PROP(n, max_bus_freq),                                  \
 			  .f_min = DT_INST_PROP(n, min_bus_freq),                                  \
@@ -1797,9 +2566,10 @@ static const struct sdhc_driver_api sdhc_api = {
                                                                                                    \
 	static struct sdhc_rtl87x3g_data sdhc_rtl87x3g_##n##_data = {                              \
 		.bus_width = DT_INST_PROP(n, bus_width),                                           \
-		.src_clock = 40000000,                                                             \
-		.bus_clock = 5000000,                                                              \
-		.power_mode = SDHC_POWER_ON,                                                       \
+		.src_clock = SDHC_SRC_CLOCK_40M,                                                   \
+		.bus_clock = 0, /* idle until driver_init() */                                     \
+		.bus_delay = SDHC_BUS_DELAY_DEFAULT,                                               \
+		.power_mode = SDHC_POWER_OFF,                                                       \
 		.timing = SDHC_TIMING_LEGACY,                                                      \
 	};                                                                                         \
                                                                                                    \

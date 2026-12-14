@@ -1,8 +1,14 @@
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/gpio/realtek-rtl87x3g-gpio.h>
+
 &sdhc0 {
 	pin-group = <1>;
 	bus-width = <4>;
 	max-bus-freq = <50000000>;
-	pwr-gpios = <&gpioa 0 GPIO_ACTIVE_HIGH>;
+	pwr-gpios = <&gpioa 15 GPIO_ACTIVE_HIGH>;
+	/* Detect switch grounds the pin while a card is in the slot. */
+	detect-gpios = <&gpiob 15 (GPIO_ACTIVE_LOW | GPIO_PULL_UP |
+				 RTL87X3G_GPIO_INPUT_DEBOUNCE_MS(50))>;
 	power-delay-ms = <0>;
 	pinctrl-0 = <&sdhc0_default>;
 	pinctrl-names = "default";
@@ -29,5 +35,9 @@
 };
 
 &gpioa {
+	status = "okay";
+};
+
+&gpiob {
 	status = "okay";
 };

@@ -56,6 +56,21 @@ tests:
       - CONFIG_DISK_ACCESS_STRESS=y
     platform_allow:
       - rtl87x3g_evb
+  drivers.disk.rtl87x3g.sdmmc.card_detect:
+    # Needs an operator to plug/unplug the card, so build only. FS is enabled
+    # here rather than selected, to avoid a Kconfig dependency loop.
+    build_only: true
+    extra_args:
+      - DTC_OVERLAY_FILE=boards/rtl87x3g_evb_sdmmc.overlay
+      - EXTRA_CONF_FILE=boards/rtl87x3g_evb_sdmmc.conf
+    extra_configs:
+      - CONFIG_DISK_ACCESS_TEST_CARD_DETECT=y
+      - CONFIG_DISK_ACCESS_TEST_FS_FORMAT=y
+      - CONFIG_FILE_SYSTEM=y
+      - CONFIG_FAT_FILESYSTEM_ELM=y
+      - CONFIG_FILE_SYSTEM_MKFS=y
+    platform_allow:
+      - rtl87x3g_evb
   drivers.disk.rtl87x3g.mmc.stress:
     build_only: true
     extra_args:

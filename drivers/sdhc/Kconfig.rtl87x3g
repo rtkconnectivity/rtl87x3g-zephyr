@@ -49,4 +49,21 @@ config SDHC_RTL87X3G_READ_STATIC_BLOCKS
 	  larger than this are automatically split into chunks of this size.
 	  Minimum value is 1, maximum is 64.
 
+config SDHC_RTL87X3G_PIN_LOG
+	bool "Trace power-gpio and pinctrl state changes"
+	default n
+	help
+	  Print every change of the card power gpio level and of the applied
+	  pinctrl state. Uses DBG_DIRECT so the trace also survives the DLPS
+	  store/restore stage, where the logging subsystem cannot flush.
+
+config SDHC_RTL87X3G_WAIT_SPIN_MS_THRESHOLD
+	int "Spin threshold (ms) before yielding to k_sleep while waiting for the SD line"
+	default 100
+	help
+	  While waiting for the SD line to become idle, busy-wait this long and
+	  then switch to sleeping 1ms between polls, so a long wait yields the
+	  CPU to the card detect work. Set to 0 to always busy-wait.
+	  subsys/sd sdmmc_wait_ready() uses the same threshold.
+
 endif

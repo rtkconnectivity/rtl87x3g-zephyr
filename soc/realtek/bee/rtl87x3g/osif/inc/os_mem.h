@@ -26,7 +26,10 @@ typedef enum
     OS_MEM_TYPE_DATA = 0x00,
     OS_MEM_TYPE_BUFFER = 0x02,
     OS_MEM_TYPE_SHARING = 0x06,
-    OS_MEM_TYPE_NUM = 0x07,
+    /* psram must added into multiheap before use */
+    OS_MEM_TYPE_PSRAM0 = 0x07,
+    OS_MEM_TYPE_PSRAM1 = 0x08,
+    OS_MEM_TYPE_NUM
 } T_OS_MEM_TYPE;
 
 void *os_mem_alloc_intern(T_OS_MEM_TYPE ram_type, size_t size);

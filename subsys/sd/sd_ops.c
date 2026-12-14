@@ -33,6 +33,14 @@ int sdmmc_read_status(struct sd_card *card)
 
 	ret = sdhc_request(card->sdhc, &cmd, NULL);
 	if (ret) {
+#if defined(CONFIG_SOC_SERIES_RTL87X3G)
+		/* -ENODEV means the card is gone, so retrying only burns the
+		 * budget on an empty bus.
+		 */
+		if (ret == -ENODEV) {
+			return -ENODEV;
+		}
+#endif
 		return SD_RETRY;
 	}
 	if (card->host_props.is_spi) {
@@ -61,20 +69,41 @@ int sdmmc_read_status(struct sd_card *card)
 	return -EBUSY;
 }
 
+#if defined(CONFIG_SOC_SERIES_RTL87X3G)
+/* Busy-poll this long before switching to a sleeping poll; 0 means never sleep. */
+#if defined(CONFIG_SDHC_RTL87X3G_WAIT_SPIN_MS_THRESHOLD)
+#define SDMMC_WAIT_READY_SPIN_MS CONFIG_SDHC_RTL87X3G_WAIT_SPIN_MS_THRESHOLD
+#else
+#define SDMMC_WAIT_READY_SPIN_MS 2
+#endif
+#endif
+
 /* Waits for SD card to be ready for data. Returns 0 if card is ready */
 int sdmmc_wait_ready(struct sd_card *card)
 {
 	int ret, timeout = CONFIG_SD_DATA_TIMEOUT * 1000;
 #if defined(CONFIG_SOC_SERIES_RTL87X3G)
 	int64_t start_time = k_uptime_get();
+	int64_t elapsed;
 #endif
 	do {
+#if defined(CONFIG_SOC_SERIES_RTL87X3G)
+		/* Polling an empty slot just burns the whole timeout. */
+		if (sdhc_card_present(card->sdhc) == 0) {
+			return -ENODEV;
+		}
+#endif
 		if (!sdhc_card_busy(card->sdhc)) {
 			/* Check card status */
 			ret = sd_retry(sdmmc_read_status, card, CONFIG_SD_RETRY_COUNT);
 			if (ret == 0) {
 				return 0;
 			}
+#if defined(CONFIG_SOC_SERIES_RTL87X3G)
+			if (ret == -ENODEV) {
+				return -ENODEV;
+			}
+#endif
 			if (ret == -ETIMEDOUT) {
 				/* If this check timed out, then the total
 				 * time elapsed in microseconds is
@@ -86,11 +115,20 @@ int sdmmc_wait_ready(struct sd_card *card)
 #endif
 			}
 		}
-		/* Delay 125us before polling again */
-		k_busy_wait(125);
 #if defined(CONFIG_SOC_SERIES_RTL87X3G)
+		/* The detect workqueue shares this cooperative priority, so
+		 * busy-waiting the full timeout would hide a removal.
+		 */
+		elapsed = k_uptime_get() - start_time;
+		if (SDMMC_WAIT_READY_SPIN_MS != 0 && elapsed >= SDMMC_WAIT_READY_SPIN_MS) {
+			k_sleep(K_MSEC(1));
+		} else {
+			k_busy_wait(125);
+		}
 	} while ((k_uptime_get() - start_time) <= (timeout / USEC_PER_MSEC));
 #else
+		/* Delay 125us before polling again */
+		k_busy_wait(125);
 		timeout -= 125;
 	} while (timeout > 0);
 #endif

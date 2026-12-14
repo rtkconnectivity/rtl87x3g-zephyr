@@ -1,0 +1,12 @@
+common:
+  harness: ztest
+  tags:
+    - disk
+    - pm
+tests:
+  drivers.disk.sd_pm.rtl87x3g:
+    # Needs an operator to plug and unplug the card on request, and a DLPS
+    # capable platform, so build only.
+    build_only: true
+    platform_allow:
+      - rtl87x3g_evb

@@ -168,6 +168,33 @@ void os_heap_init_zephyr(void)
     //MULTI_HEAP_ADD(RAM_TYPE_DSPSHARE, dsp_ram_0);
 }
 
+/* The psram heaps cannot be registered in os_heap_init_zephyr(): the psram is
+ * still powered down at that point. The application has to call
+ * psram_heap_init() itself, once the psram has been powered up.
+ *
+ * Each heap needs its own devicetree memory-region node, and the two nodes are
+ * checked separately: a missing heap_psram0 / heap_psram1 node only makes that
+ * one psram heap unavailable and is reported at runtime.
+ */
+void psram_heap_init(void)
+{
+#if DT_NODE_EXISTS(DT_NODELABEL(heap_psram0))
+    /* ram type: RAM_TYPE_PSRAM0 */
+    MULTI_HEAP_ADD(RAM_TYPE_PSRAM0, heap_psram0);
+#else
+    printk("psram_heap_init error! devicetree node heap_psram0 is missing, "
+           "RAM_TYPE_PSRAM0 heap is unavailable\n");
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(heap_psram1))
+    /* ram type: RAM_TYPE_PSRAM1 */
+    MULTI_HEAP_ADD(RAM_TYPE_PSRAM1, heap_psram1);
+#else
+    printk("psram_heap_init error! devicetree node heap_psram1 is missing, "
+           "RAM_TYPE_PSRAM1 heap is unavailable\n");
+#endif
+}
+
 /* Original sys_multi_heap_free_kheap() is using sys_heap API which is not processing in critical section.
  * Implement a kheap version to make sure os_mem_free is thread-safe.
  */
@@ -259,8 +286,28 @@ bool os_mem_peek_zephyr(RAM_TYPE ram_type, size_t *p_size)
     case RAM_TYPE_DTCM:
         heap_size = DT_REG_SIZE(DT_NODELABEL(heap_dtcm));
         break;
+#if DT_NODE_EXISTS(DT_NODELABEL(heap_psram0))
+    case RAM_TYPE_PSRAM0:
+        heap_size = DT_REG_SIZE(DT_NODELABEL(heap_psram0));
+        break;
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(heap_psram1))
+    case RAM_TYPE_PSRAM1:
+        heap_size = DT_REG_SIZE(DT_NODELABEL(heap_psram1));
+        break;
+#endif
     default:
         printk("Invalid ram_type %d for os_mem_peek!\n",ram_type);
+        *p_size = 0;
+        return true;
+    }
+
+    /* The psram heaps are only registered once the application has called
+     * psram_heap_init(), so the k_heap may still be empty here.
+     */
+    if (k_heap_array[ram_type].heap.heap == NULL) {
+        printk("Heap of ram_type %d is not initialized for os_mem_peek!\n", ram_type);
+        *p_size = 0;
         return true;
     }
 
@@ -1507,31 +1554,49 @@ bool os_pm_restore_zephyr(void)
     return true;
 }
 
-void pendcall_handler(struct k_work *item)
+/*
+ * A k_work must not be freed from its own handler: the work queue thread still
+ * writes work->flags after the handler returns. Pending calls are therefore
+ * passed through an ISR-safe message queue and drained by one static k_work.
+ */
+#define PEND_CALL_MSGQ_LEN 16
+
+K_MSGQ_DEFINE(pend_call_msgq, sizeof(struct pend_call), PEND_CALL_MSGQ_LEN, 4);
+
+static void pendcall_handler(struct k_work *item);
+static K_WORK_DEFINE(pend_call_work, pendcall_handler);
+
+static void pendcall_handler(struct k_work *item)
 {
-    struct pend_call *pc = CONTAINER_OF(item, struct pend_call, work);
-    pc->pend_func(pc->para1, pc->para2);
-    sys_multi_heap_free_kheap(&multi_heap, pc);
+    struct pend_call pc;
+
+    ARG_UNUSED(item);
+
+    while (k_msgq_get(&pend_call_msgq, &pc, K_NO_WAIT) == 0)
+    {
+        pc.pend_func(pc.para1, pc.para2);
+    }
 }
 
 bool os_timer_pend_function_call_zephyr(void (*p_pend_function)(void *, uint32_t),
                                  void *para1, uint32_t para2, bool *ret)
 {
     int err;
-    struct pend_call *pc = sys_multi_heap_alloc(&multi_heap, (void *)RAM_TYPE_DATA_ON, sizeof(struct pend_call));
+    struct pend_call pc = {
+        .pend_func = p_pend_function,
+        .para1 = para1,
+        .para2 = para2,
+    };
 
-    if (pc != NULL)
+    err = k_msgq_put(&pend_call_msgq, &pc, K_NO_WAIT);
+    if (err == 0)
     {
-        pc->pend_func = p_pend_function;
-        pc->para1 = para1;
-        pc->para2 = para2;
-        k_work_init(&pc->work, pendcall_handler);
-        err = k_work_submit(&pc->work);
+        /* Submitting while the handler is running re-queues it, so no wakeup is lost. */
+        err = k_work_submit(&pend_call_work);
     }
     else
     {
-        DBG_DIRECT("%s: Alloc pendcall data failed because data ram heap is full",__func__);//pend stage cannot use DBG_DIRECT? other wise it would trigger hf.
-        err = -10;
+        DBG_DIRECT("%s: pendcall msgq is full",__func__);//pend stage cannot use DBG_DIRECT? other wise it would trigger hf.
     }
 
     *ret = (err >= 0) ? true : false;

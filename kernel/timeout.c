@@ -366,6 +366,26 @@ void sys_clock_announce_only_add_ticks(int32_t ticks)
 	k_spin_unlock(&timeout_lock, key);
 }
 
+/*
+ * Restore the ticks slept in DLPS in two steps. Both steps of the "time base" update, i.e.
+ * sys_clock_restore_tick_and_cycle() and sys_clock_announce_subtract_pended(), MUST be
+ * called back to back with interrupts disabled:
+ *
+ *   - sys_clock_restore_tick_and_cycle() advances curr_tick/cycle_count by pended_ticks.
+ *   - sys_clock_announce_subtract_pended() subtracts the same pended_ticks from the dticks
+ *     in the timeout list, so that the list is relative to the new curr_tick again.
+ *
+ * Between the two steps curr_tick is new while the list is still relative to the old one.
+ * If the SysTick ISR (sys_clock_announce(1)) or any z_add_timeout() caller runs in that
+ * window, an excluded timer that is about to expire (e.g. dticks <= 1 when entering DLPS)
+ * may be fired on the stale list; its handler restarts it relative to the stale list, and
+ * the subsequent subtraction of pended_ticks then makes the restarted timer expire
+ * immediately again, i.e. the timer callback is executed twice in a row.
+ *
+ * The expired callbacks are intentionally NOT invoked in the subtract step; they are run by
+ * sys_clock_announce_run_expired() after interrupts are re-enabled, so that a callback
+ * which restarts its own timer sees a consistent curr_tick and timeout list.
+ */
 void sys_clock_restore_tick_and_cycle(void)
 {
 	/* restore cycle_count. */
@@ -374,7 +394,10 @@ void sys_clock_restore_tick_and_cycle(void)
 	curr_tick += pended_ticks;
 }
 
-void sys_clock_announce_process_timeout(void)
+/* Subtract pended_ticks from the timeout list without executing any callback. Must be called
+ * right after sys_clock_restore_tick_and_cycle() with interrupts still disabled.
+ */
+void sys_clock_announce_subtract_pended(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&timeout_lock);
 
@@ -395,10 +418,16 @@ void sys_clock_announce_process_timeout(void)
 
 	pended_ticks = 0;
 
-	/* Separate the handling of pending tick counts and timeout
-	 * callback functions to avoid errors when a timer is started
-	 * during the timer callback.
-	 */
+	k_spin_unlock(&timeout_lock, key);
+}
+
+/* Execute the callbacks of all timeouts expired during DLPS (dticks == 0). Call it after
+ * sys_clock_announce_subtract_pended() and with interrupts enabled.
+ */
+void sys_clock_announce_run_expired(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&timeout_lock);
+	struct _timeout *t;
 
 	for (t = first();
 	     (t != NULL) && (t->dticks == 0);

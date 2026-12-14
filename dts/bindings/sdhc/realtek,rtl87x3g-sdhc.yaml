@@ -52,3 +52,19 @@ properties:
       This gpio is used generate interrupt with sdio card in 4bit mode.
       It's not necessary in 1bit mode.
       This gpio should be configured to the same pin as D1 line.
+
+  detect-gpios:
+    type: phandle-array
+    description: |
+      Card detect pin
+      The controller has no built-in card detect logic, so an extra gpio
+      connected to the card slot detect switch is used instead. The pin is
+      "active" when a card is inserted, so match the active low/high flag and
+      the pull to the board wiring, and add
+      RTL87X3G_GPIO_INPUT_DEBOUNCE_MS(ms) to debounce the switch, e.g.
+
+        detect-gpios = <&gpiob 5 (GPIO_ACTIVE_LOW | GPIO_PULL_UP |
+                                  RTL87X3G_GPIO_INPUT_DEBOUNCE_MS(50))>;
+
+      With this property sdhc_get_card_present() reports the real card state
+      and SDHC_INT_INSERTED / SDHC_INT_REMOVED can be enabled.

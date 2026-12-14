@@ -29,7 +29,8 @@
 #include <rtl876x_pinmux.h>
 LOG_MODULE_REGISTER(rtl87x3g_pm, LOG_LEVEL_INF);
 
-extern void sys_clock_announce_process_timeout(void);
+extern void sys_clock_announce_subtract_pended(void);
+extern void sys_clock_announce_run_expired(void);
 extern void sys_clock_restore_tick_and_cycle(void);
 typedef struct
 {
@@ -44,6 +45,7 @@ typedef struct
     uint32_t clock_23c;
     uint32_t clock_244;
     uint32_t reg_pmux_sdio_ctrl_2b4;
+    uint32_t clock_2d4;
     uint32_t clock_348;
     uint32_t clock_370;
     uint32_t clock_374;
@@ -185,13 +187,21 @@ void pm_reusme_systick_and_process_timeout(void)
 	 * k_work item submitted from its resume callback; the work item will run in thread context
 	 * after the tick count has been restored.
 	 */
+	/* Restoring the tick count and subtracting the pended ticks from the timeout list must be
+	 * atomic w.r.t. the SysTick ISR. os_pm_restore_os_tick_count() re-enables SysTick (a tick
+	 * may already be pending), so if interrupts were enabled between the restore of curr_tick
+	 * and the list update, sys_clock_isr() would announce on a stale list and a periodically
+	 * restarted (excluded) timer could expire twice in a row. See the comment above
+	 * sys_clock_restore_tick_and_cycle() in kernel/timeout.c.
+	 */
 	__disable_irq();
 	os_pm_restore_os_tick_count();
 	sys_clock_restore_tick_and_cycle();
+	sys_clock_announce_subtract_pended();
 	__enable_irq();
 
-	/* Subtract the pended tick from the timeout list and manually trigger a timeout process. */
-	sys_clock_announce_process_timeout();
+	/* Execute the timeouts expired during sleep with a consistent tick count and list. */
+	sys_clock_announce_run_expired();
 }
 
 #if defined(CONFIG_REALTEK_PM_WAKEUP_REASON_GET)
